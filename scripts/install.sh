@@ -1,6 +1,6 @@
 #!/bin/sh
-# Install luce into /rw_data/luce (zero rootfs edits by default!)
-# Pass --enable-systemd to also install & enable systemd unit (starts before AppManager on boot).
+# Install luce (daemon + ALSA tap + AppSetup bridge + native HomeScreen UI) into /rw_data/luce.
+# Zero rootfs edits by default! Pass --enable-systemd to enable boot service.
 set -eu
 
 SRC="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
@@ -14,20 +14,26 @@ for arg in "$@"; do
     esac
 done
 
-mkdir -p "$DST"
+mkdir -p "$DST/ui"
 cp "$SRC/dist/luced" "$DST/luced"
 cp "$SRC/dist/libasound_module_pcm_tap.so" "$DST/libasound_module_pcm_tap.so"
 cp "$SRC/qml/luce_bridge.snippet.qml" "$DST/luce_bridge.snippet.qml"
+cp "$SRC/scripts/patch_home_qml.sh" "$DST/patch_home_qml.sh"
 cp "$SRC/scripts/luce-start.sh" "$DST/luce-start.sh"
 cp "$SRC/scripts/luce-stop.sh" "$DST/luce-stop.sh"
+cp "$SRC/ui/LuceApp.qml" "$DST/ui/LuceApp.qml"
+cp "$SRC/ui/icon_luce.png" "$DST/ui/icon_luce.png"
+
 chmod 0755 "$DST/luced" "$DST/libasound_module_pcm_tap.so" \
-           "$DST/luce-start.sh" "$DST/luce-stop.sh"
-chmod 0644 "$DST/luce_bridge.snippet.qml"
+           "$DST/patch_home_qml.sh" "$DST/luce-start.sh" "$DST/luce-stop.sh"
+chmod 0644 "$DST/luce_bridge.snippet.qml" "$DST/ui/LuceApp.qml" "$DST/ui/icon_luce.png"
 
 if command -v chsmack >/dev/null 2>&1; then
-    chsmack -a "_" "$DST" "$DST/luced" "$DST/libasound_module_pcm_tap.so" \
-                   "$DST/luce_bridge.snippet.qml" "$DST/luce-start.sh" \
-                   "$DST/luce-stop.sh" 2>/dev/null || true
+    chsmack -a "_" "$DST" "$DST/ui" \
+                   "$DST/luced" "$DST/libasound_module_pcm_tap.so" \
+                   "$DST/luce_bridge.snippet.qml" "$DST/patch_home_qml.sh" \
+                   "$DST/luce-start.sh" "$DST/luce-stop.sh" \
+                   "$DST/ui/LuceApp.qml" "$DST/ui/icon_luce.png" 2>/dev/null || true
 fi
 
 if [ "$ENABLE_SYSTEMD" -eq 1 ]; then
@@ -42,4 +48,4 @@ fi
 
 echo "Installed luce to $DST."
 echo "Start manually now with: $DST/luce-start.sh"
-echo "(If AppSetup is already running, restart AppSetup once or reboot so it loads the bind-mounted QML bridge.)"
+echo "(If AppSetup/AppHomeScreen are already running, restart them once or reboot to load the bind-mounted QML.)"

@@ -1,14 +1,22 @@
 #!/bin/sh
 # Runtime start script for luce (zero rootfs edits!)
-# Uses tmpfs bind-mounts under /run/luce for ALSA tap & AppSetup QML bridge.
+# Uses tmpfs bind-mounts under /run/luce for:
+#   - /etc/asound.conf (ALSA extplug PCM tap)
+#   - /app/share/AppSetup/qml_eco3.0/main.qml (AppSetup modelUsm bridge)
+#   - /app/share/AppHomeScreen/qml_eco3.0/component/QMenuPageNoDrag.qml (luce Home tile)
+#   - /app/share/AppHomeScreen/qml_eco3.0/HomeScreen/QHMI_HomeScreenMain_Advanced.qml (LuceApp overlay)
 set -eu
 
 BASE="${LUCE_BASE:-/rw_data/luce}"
 RUN="/run/luce"
 MAIN_QML="/app/share/AppSetup/qml_eco3.0/main.qml"
+HOME_MENU_QML="/app/share/AppHomeScreen/qml_eco3.0/component/QMenuPageNoDrag.qml"
+HOME_MAIN_QML="/app/share/AppHomeScreen/qml_eco3.0/HomeScreen/QHMI_HomeScreenMain_Advanced.qml"
 ASOUND_CONF="/etc/asound.conf"
+
 TAP_SO="$BASE/libasound_module_pcm_tap.so"
 SNIPPET="$BASE/luce_bridge.snippet.qml"
+PATCH_HOME="$BASE/patch_home_qml.sh"
 DAEMON="$BASE/luced"
 
 MODE="${LUCE_MODE:-dual}"
@@ -32,11 +40,10 @@ fi
 chmod 0666 /dev/shm/ambient_pcm_ring 2>/dev/null || true
 smack_open /dev/shm/ambient_pcm_ring
 
-# 2. Generate runtime /run/luce/asound.conf and bind-mount over /etc/asound.conf
+# 2. Runtime ALSA extplug overlay on /etc/asound.conf
 if ! grep -q " $ASOUND_CONF " /proc/mounts 2>/dev/null; then
     HW_PCM="hw:0,2"
     if [ -r /proc/asound/pcm ] && ! grep -q "^00-02:" /proc/asound/pcm; then
-        # VM fallback: Dummy card exposes hw:0,0 instead of car DSP hw:0,2
         HW_PCM="hw:0,0"
     fi
     cp "$ASOUND_CONF" "$RUN/asound.conf"
@@ -70,7 +77,7 @@ EOF
     mount --bind "$RUN/asound.conf" "$ASOUND_CONF"
 fi
 
-# 3. Patch AppSetup main.qml into tmpfs and bind-mount (zero rootfs writes!)
+# 3. Runtime AppSetup main.qml bridge overlay
 if [ -f "$MAIN_QML" ] && [ -f "$SNIPPET" ] && ! grep -q " $MAIN_QML " /proc/mounts 2>/dev/null; then
     if ! grep -q "GEN5W_AMBIENT_SYNC_BRIDGE_START" "$MAIN_QML"; then
         awk '
@@ -94,7 +101,27 @@ if [ -f "$MAIN_QML" ] && [ -f "$SNIPPET" ] && ! grep -q " $MAIN_QML " /proc/moun
     fi
 fi
 
-# 4. Start luced daemon
+# 4. Runtime HomeScreen QML overlay (adds native "luce" tile & LuceApp.qml 1920x720 UI)
+if [ -x "$PATCH_HOME" ] && [ -f "$BASE/ui/LuceApp.qml" ] && [ -f "$HOME_MENU_QML" ] && [ -f "$HOME_MAIN_QML" ]; then
+    smack_open "$BASE/ui"
+    smack_open "$BASE/ui/LuceApp.qml"
+    smack_open "$BASE/ui/icon_luce.png"
+    if ! grep -q "LUCE_HOME_TILE_START" "$HOME_MENU_QML" || ! grep -q "LUCE_HOME_LOADER_START" "$HOME_MAIN_QML"; then
+        if "$PATCH_HOME" "$HOME_MENU_QML" "$RUN/QMenuPageNoDrag.qml" \
+                         "$HOME_MAIN_QML" "$RUN/QHMI_HomeScreenMain_Advanced.qml" \
+                         "file://$BASE/ui"; then
+            chmod 0644 "$RUN/QMenuPageNoDrag.qml" "$RUN/QHMI_HomeScreenMain_Advanced.qml"
+            smack_open "$RUN/QMenuPageNoDrag.qml"
+            smack_open "$RUN/QHMI_HomeScreenMain_Advanced.qml"
+            mount --bind "$RUN/QMenuPageNoDrag.qml" "$HOME_MENU_QML"
+            mount --bind "$RUN/QHMI_HomeScreenMain_Advanced.qml" "$HOME_MAIN_QML"
+        else
+            echo "luce: WARNING: HomeScreen QML patch skipped (anchor mismatch)" >&2
+        fi
+    fi
+fi
+
+# 5. Start luced daemon
 if [ -f "$RUN/luced.pid" ] && kill -0 "$(cat "$RUN/luced.pid")" 2>/dev/null; then
     echo "luced already running (pid $(cat "$RUN/luced.pid"))"
     exit 0

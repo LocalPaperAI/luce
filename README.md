@@ -2,17 +2,17 @@
 
 # luce — Reactive Dual-Zone Ambient Lighting for Hyundai Gen5W_L
 
-**Real-time speed, music, EV charging, regen & safety ambient lighting for rooted Hyundai IONIQ 6 Linux Gen5W_L head units**
+**Real-time speed, music, EV charging, regen & safety ambient lighting — plus a native 1920×720 touchscreen app — for rooted Hyundai IONIQ 6 Linux Gen5W_L head units**
 
-[![Status](https://img.shields.io/badge/status-VM%20verified%20(v0.1)-f59e0b?style=flat-square)](#vm-verification)
-[![Target](https://img.shields.io/badge/Gen5W__L-260128%20(IONIQ%206)-0969da?style=flat-square)](#architecture)
-[![Language](https://img.shields.io/badge/C11-91%20KB%20%2B%2028%20KB%20ALSA%20tap-2ea44f?style=flat-square)](#quick-start)
+[![Status](https://img.shields.io/badge/status-VM%20verified%20(v0.2)-2ea44f?style=flat-square)](#vm-verification)
+[![Target](https://img.shields.io/badge/Gen5W__L-260128%20(IONIQ%206)-0969da?style=flat-square)](#how-it-works)
+[![Language](https://img.shields.io/badge/C11%20%2B%20QML-114%20KB%20%2B%2028%20KB%20ALSA%20tap-2ea44f?style=flat-square)](#quick-start)
 [![Install](https://img.shields.io/badge/install-zero%20rootfs%20edits%20%2F%20reversible-6f42c1?style=flat-square)](#installation--usage)
 [![License](https://img.shields.io/badge/license-GPL--3.0--or--later-blue?style=flat-square)](LICENSE)
 
-*No external LED controller. No firmware flashing. Pure C11 daemon + lock-free ALSA audio tap driving the car's own stock dual-zone cabin lights.*
+*No external LED controller. No firmware flashing. Pure C11 daemon + lock-free ALSA audio tap + native Hyundai eco3.0 touchscreen app driving the car's own stock dual-zone cabin lights.*
 
-[Quick Start](#quick-start) · [How It Works](#how-it-works) · [Feature Status](#feature-status) · [EEPROM Protection](#bcm-eeprom-wear-protection--fading) · [Live API](#live-control-api) · [VM Verification](#vm-verification)
+[Screenshots](#touchscreen-app) · [Quick Start](#quick-start) · [How It Works](#how-it-works) · [Feature Status](#feature-status) · [CAN Signals](#verified-can--d-bus-signals) · [EEPROM Protection](#bcm-eeprom-wear-protection--fading) · [VM Verification](#vm-verification)
 
 </div>
 
@@ -20,7 +20,7 @@
 
 > [!WARNING]
 > **VM-tested only — not yet tested on a physical car:**
-> Everything in this repository has been reverse-engineered, cross-compiled, and verified end-to-end on a live **Gen5W_L QEMU/KVM VM** (`CE_E.EUR.S5W_L.001.001.260128`, `car_type=55`, `optUNECE=1` enforcing Smack) against captured MCU/CAN traces and live ALSA audio playback.
+> Everything in this repository has been reverse-engineered, cross-compiled, and verified end-to-end on a live **Gen5W_L QEMU/KVM VM** (`CE_E.EUR.S5W_L.001.001.260128`, `car_type=55`, `optUNECE=1` enforcing Smack) against captured MCU/CAN traces, live ALSA audio playback, and live 1920×720 touchscreen interaction.
 > **It has NOT yet been tested on a physical IONIQ 6.** Use at your own risk, always keep SSH/recovery access, and review the [BCM EEPROM Wear Protection](#bcm-eeprom-wear-protection--fading) section before choosing faster update profiles.
 
 > [!IMPORTANT]
@@ -32,14 +32,36 @@
 
 ---
 
+## Touchscreen App
+
+`luce` ships with a native **Hyundai Gen5W `eco3.0` 1920×720 QtQuick app** (`LuceApp.qml`) that registers its own glowing **`luce`** icon directly on the car's Home Screen (auto-adapting live to Day `#GUI_DAY` and Night `#GUI_NIGHT` themes, bilingual IT/EN, with genuine `HKMC_FONT` and OEM beep feedback — works standalone or side-by-side with `ioniqApp`).
+
+<p align="center">
+  <img src="docs/screenshots/home_tile.png" alt="luce Home Screen icon on IONIQ 6 Gen5W_L" width="49%" />
+  <img src="docs/screenshots/tab_modes.png" alt="luce Modes & Live Dual-Zone LED preview" width="49%" />
+</p>
+<p align="center">
+  <img src="docs/screenshots/tab_alerts.png" alt="luce Alerts & Effects toggles" width="49%" />
+  <img src="docs/screenshots/tab_safety.png" alt="luce BCM EEPROM Safety & TX budget" width="49%" />
+</p>
+
+<details>
+<summary><strong>View Live Telemetry & Bench Test tab screenshot</strong></summary>
+<p align="center">
+  <img src="docs/screenshots/tab_telemetry.png" alt="luce Live CAN/DSP Telemetry & Bench Test" width="85%" />
+</p>
+</details>
+
+---
+
 ## Highlights
 
 - **Signature IONIQ 6 Dual-Zone (`mode=dual`)** — **Upper strip (`0x4AD`)** tracks live vehicle speed while **Lower strip (`0x05F`, `d4=0x02`)** pulses to playing music (falling back smoothly to a speed accent when silent or on FM/DAB radio).
+- **Charging Progress Glow (`mode=charge` + `auto_charge`)** — automatically pulses color & gentle breathing brightness (`5 ↔ 8`) by live HV battery **SoC %** while DC/AC charging (`red → amber → cyan → green`), supporting IONIQ 6 E-GMP `VCMS_Rdy` frames (`0x30B`/`0x30D`) and live kW (`0x30E`/`0x3B7`).
+- **Live Regen / Acceleration Visualizer (`mode=regen` + `regen_overlay`)** — sums real-time signed dual-motor power (`MG1 0x253 + MG2 0x2D8`, `-512..+510 kW`): upper strip glows **vivid mint green** under heavy regenerative braking and sweeps **cyan → magenta → track red** under hard acceleration.
+- **Safety & Body Accent Flashes** — instant high-priority accent overlays on **Blind-Spot / Cross-Traffic / Safe Exit Warnings** (`BCW 0x1BB`, `RCCW 0x1E6`, `RCCA/SEA 0x1E7` → Track Red), **Door / Trunk Open** (`can0 0x411/0x414` + System D-Bus `0x834B`/`0x8390` → Welcome Mint/Cyan), and **Hazard Switch** (`can1 0x413` → Amber), snapping straight back to your active mode when cleared.
 - **Zero-glitch Linux audio tap** — custom ALSA `extplug` ([libasound_module_pcm_tap.so](src/pcm_tap.c), `28 KB`) intercepts `main_48k` via a 4-slot lock-free shared-memory ring (`/dev/shm/ambient_pcm_ring`), covering **CarPlay (wired & wireless)**, **Android Auto**, **USB Media**, and **Bluetooth A2DP** with zero mutexes, zero blocking I/O, and full `snd_pcm_mmap_writei` support.
-- **Exact OEM 64-color palette** — uses the exact 64-entry IONIQ 6 New HMC RGB wheel (`LUT_9f3ca0` / `0x9f42a0`) extracted from `AppSetup` `.rodata`, verified bit-for-bit on decoded `0x4AD`/`0x05F` CAN TX frames.
-- **Zero access-control bypass** — never spoofs binary identity or circumvents `micommanager_userspace`'s `binary_list`; a tiny bind-mounted QML bridge in the resident `AppSetup` process executes its own native `modelUsm` setters (including the mandatory `120 ms` CAN idle-reset frames).
-- **Tiny pure C11 footprint** — `luced` (`91 KB`) + `libasound_module_pcm_tap.so` (`28 KB`), cross-compiled for `x86_64-linux-gnu.2.25` with `-mcpu=x86_64` (Apollo Lake SSE4.2 safe, **0 AVX/AVX2 instructions**).
-- **Zero rootfs edits & 100% reversible** — lives in `/rw_data/luce/` with runtime tmpfs bind-mounts under `/run/luce/`, auto-restores your original saved ambient colors on `mode=off`, and rolls back cleanly with a single script.
+- **Zero access-control bypass & zero rootfs edits** — never spoofs binary identity or bypasses `micommanager_userspace`'s `binary_list`; a tiny tmpfs bind-mounted QML bridge in `AppSetup` executes its own native `modelUsm` setters (`0x4AD`/`0x05F` + mandatory `120 ms` idle reset). Everything lives in `/rw_data/luce/`, auto-restores original colors on `mode=off`, and rolls back cleanly in one script.
 
 ---
 
@@ -47,16 +69,18 @@
 
 | Feature | State | Details |
 |---|:---:|---|
+| Native 1920×720 Home Screen App (`LuceApp.qml`) | **VM Verified** | Custom `icon_luce.png` tile (`99003`), Day/Night `eco3.0`, IT/EN, coexists cleanly with `ioniqApp` |
 | Dual-Zone Sync (`Upper = Speed`, `Lower = Music`) | **VM Verified** | Independent `0x4AD` + `0x05F` (`d4=0x02`) CAN TX + `+120 ms` idle resets |
-| Speed Sync (`0 → 165+ km/h` + optional brightness) | **VM Verified** | System D-Bus `NotifySpeedValueEvent` (`0x8393`) + passive `can0` `0x1AB` fallback |
+| Speed Sync (`0 → 165+ km/h` + optional brightness) | **VM Verified** | System D-Bus `NotifySpeedValueEvent` (`0x8393`) + passive `can0` `0x1AB` (`*0.5 km/h`) fallback |
 | Music Sync (3-band DSP + AGC + beat detection) | **VM Verified** | Lock-free ALSA `extplug` tap on `main_48k` (`CarPlay / AA / USB / BT`; `0` glitches) |
-| Auto-restore original user colors (`mode=off`) | **VM Verified** | Snapshots saved upper/lower/brightness via `AppSetup` before modifying anything |
-| Built-in local Web Dashboard (`:8790/`) | **VM Verified** | Live RGB strip previews, audio meters, mode & wear-profile switcher, TX/hr counter |
-| Zero-rootfs bind-mount install & clean rollback | **VM Verified** | `0` Smack denials under `optUNECE=1`; `luce-stop.sh` unmounts cleanly |
-| **Charging Progress Glow (SoC % `red → amber → cyan → green`)** | **In Progress (v0.2)** | CAN bitfields verified (`0x2FC`/`0x0BC2FA02` SoC%, `0x326`/`0x25C`/`0x30B` AC/DC, `0x30E`/`0x3B7` kW) |
-| **Regen / Acceleration Visualizer** | **In Progress (v0.2)** | Live signed dual-motor kW verified (`0x253`/`0x09425003` MG1 + `0x2D8`/`0x0B42D503` MG2, `-512..+510 kW`) |
-| **Turn-Signal / Blind-Spot (BCW) / Door-Open Flash** | **In Progress (v0.2)** | Reversing exact body/safety CAN & D-Bus bitfields before wiring + VM testing |
+| Charging Progress Glow (SoC % `red → amber → cyan → green`) | **VM Verified** | Live `VCMS 0x30B/0x30D` + `0x2FC` (`0.5%/LSB`) + `0x30E/0x3B7` kW + slow breathing pulse |
+| Regen / Acceleration Visualizer (live `MG1+MG2 kW`) | **VM Verified** | Signed 10-bit LE `0x253` + `0x2D8` (`-512..-1 kW` green regen, `+1..+510 kW` cyan→red accel) |
+| Blind-Spot / Cross-Traffic / Safe Exit Flash | **VM Verified** | `can0` `0x1BB` (BCW), `0x1E6` (RCCW), `0x1E7` (RCCA/SEA) → instant Track Red (`B=10`) |
+| Door / Trunk / Hood Welcome Glow | **VM Verified** | `can0` `0x411` + `0x414` + System D-Bus `0x834B` / `0x8390(0x11)` → Welcome Mint/Cyan (`B=9`) |
+| Hazard Switch Accent Flash | **Implemented** | Passive `can1` (I-CAN) `0x413` `ExtLamp_HzrdSwSta` → Amber accent (car-only; `can1` absent on VM) |
+| Active L/R Turn-Signal Indicator | **Hardware Limit** | Static audit of all 10 head-unit CAN binaries confirmed active L/R blinkers stay on C-CAN (not forwarded to `can0`/`can1`/Micom) |
 | FM/DAB Radio audio reactivity | **Hardware Limit** | OEM FM/DAB bypasses Linux ALSA directly to external DSP/AMP; gracefully falls back to speed sync |
+| Auto-restore original colors & zero-rootfs rollback | **VM Verified** | `0` Smack denials under `optUNECE=1`; `luce-stop.sh` restores colors & unmounts all 4 bind-mounts |
 
 ---
 
@@ -75,12 +99,13 @@ flowchart LR
   end
 
   subgraph Bus["Vehicle Signals"]
-    dbus["System D-Bus<br/>NotifySpeedValueEvent"]
-    can["SocketCAN can0<br/>0x1AB · 0x455 · 0x3FD"]
+    dbus["System D-Bus<br/>0x8393 Speed · 0x834B/0x8390 Doors"]
+    can["SocketCAN can0 (+ can1)<br/>SoC · VCMS · MG1/MG2 · BCW · Doors"]
   end
 
   subgraph Core["luce"]
-    luced["luced (C11)<br/>3-band DSP · LUT_9f3ca0<br/>EEPROM wear guard"]
+    luced["luced (C11, 114 KB)<br/>3-band DSP · LUT_9f3ca0<br/>Priority Engine · EEPROM guard"]
+    ui["LuceApp.qml (HomeScreen)<br/>Native 1920×720 Touch UI"]
     qml["AppSetup QML Bridge<br/>(/run/luce/main.qml)"]
     micom["micommanager_userspace<br/>CAN 0x4AD / 0x05F"]
   end
@@ -91,21 +116,41 @@ flowchart LR
   shm --> luced
   dbus --> luced
   can --> luced
-  luced -- "HTTP 127.0.0.1:8790/cmd" --> qml
+  ui <-->|"HTTP :8790 /status & /mode"| luced
+  luced -- "HTTP :8790/cmd" --> qml
   qml -- "native modelUsm setters" --> micom
 ```
 
-1. **Lock-free audio capture (`pcm_tap.c`):** `luce-start.sh` bind-mounts a runtime overlay onto `/etc/asound.conf` that wraps `pcm.!main_48k` with `type tap` backed by `main_48k_dmix` (auto-detecting `hw:0,2` on the real car vs `hw:0,0` on the VM). Inside `transfer()`, samples pass through verbatim via `snd_pcm_areas_copy` and are mirrored atomically into one of four SPSC producer slots in `/dev/shm/ambient_pcm_ring`.
-2. **Real-time DSP & color mapping (`luced.c`):** Reads new stereo frames at 40 Hz, splits `<180 Hz` bass, `180–2400 Hz` mid, and `>2400 Hz` treble with adaptive AGC + beat onset detection, merges live speed (`NotifySpeedValueEvent` / `0x1AB`), and maps each strip to exact indices in the IONIQ 6 64-color wheel (`LUT_9f3ca0`).
-3. **Sanctioned OEM CAN transmission (`luce_bridge.snippet.qml`):** Bind-mounted into `AppSetup`'s `main.qml` before `AppSetup` starts. Polls `http://127.0.0.1:8790/cmd` every `250 ms` and applies at most **one** `modelUsm` setter per tick (`usmLightsCustomColor`, `usmLightsCustomColorUpper`, `usmLightsCustomColorBottom`, `usmLightIndoorMoodBrightness`), letting `AppSetup` cleanly emit `0x4AD`/`0x05F` + its mandatory `120 ms` idle-reset frame.
+---
+
+## Verified CAN & D-Bus Signals
+
+All bitfields below were statically proven from Gen5W_L x86-64 disassembly (`AppHomeScreen`, `AppSetup`, `AppCamera`, `TmsRemoteApp`, `TmsFgApp`, `TmsVcrmApp`, `micommanager_userspace`). `luced` listens passively to **both** 11-bit (`CAN_TYPE=2`) and 29-bit extended (`CAN_TYPE=3` / 3DHighExt) IDs:
+
+<details>
+<summary><strong>Full IONIQ 6 CAN / D-Bus signal table (Intel LE)</strong></summary>
+
+| Signal | Bus | 11-bit / 29-bit Ext ID | Bits (Intel LE) | Decoding |
+|---|---|---|---|---|
+| **HV Display SoC %** (`xEV_SocDis`) | `can0` | `0x2FC` / `0x0BC2FA02` | B7 `[7:0]` (8b) | `raw * 0.5 %` (`0..200`, `0xFF` invalid); fallback `0x237`/`0x08C23502` B2 |
+| **IONIQ 6 Charging State** (`VCMS_02_100MS_1`) | `can0` | `0x30B` / `0x0C030A01` | `Rdy`: B4`[3:2]`, `DC`: B6`[3:2]`, `AC`: B6`[5:4]` | `1` = active (primary when `VCMS_Rdy == 1`) |
+| **IONIQ 6 Charging Alarm** (`VCMS_02_100MS_3`) | `can0` | `0x30D` / `0x0C030A03` | `Stat`: B7`[3:0]`, `Sub`: B7`[7:4]` | `Stat==2\|\|Sub==1` AC; `Stat==3\|\|Sub==2` DC; fallback `0x326`/`0x25C` |
+| **Charging Power kW** (`OBC` / `VCMS`) | `can0` | `0x3B7`, `0x30C`, `0x30E` | `0x3B7` B3 (`*0.1`); `0x30C` bit 47 (9b); `0x30E` bit 48 (9b) | Live AC (`0.1 kW/LSB`) & DC (`1 kW/LSB`) charging power |
+| **Live Motor & Regen Power** (`MG1` + `MG2`) | `can0` | `0x253`/`0x09425003` + `0x2D8`/`0x0B42D503` | B5..B6 bit 40 (10b signed LE) | `0x1FF`=invalid; `-512..-1 kW` regen, `0..+510 kW` accel (`MG1 + MG2`) |
+| **Blind-Spot / Cross-Traffic / SEA** | `can0` | `0x1BB`/`0x06C1BA01`, `0x1E6`/`0x0781E501`, `0x1E7`/`0x0781E502` | `0x1BB`/`0x1E6` B4`[3:2]` L, B4`[5:4]` R; `0x1E7` RCCA/SEA | `>= 1` triggers instant Track Red (`B=10`) safety flash |
+| **Doors / Hood / Trunk** | `can0` + D-Bus | `0x411` (`ICU_02`), `0x414` (`ICU_05`), D-Bus `0x834B` & `0x8390(0x11)` | `0x411` FL B3`[1:0]`, FR B4`[3:2]`, Hood B5`[5:4]`, RL B6`[5:4]`, RR B7`[1:0]`; `0x414` Trunk B2`[5:4]` | `1` = open → Welcome Mint/Cyan (`B=9`) |
+| **Hazard Switch** (`ExtLamp_HzrdSwSta`) | `can1` | `0x413` (`ICU_04_200ms_high`) | B3`[3:2]` (2b) | `1` = hazard active → Amber accent |
+| **Vehicle Speed** | D-Bus + `can0` | D-Bus `0x8393` (`NotifySpeedValueEvent`) + `0x1AB`/`0x0681AA01` | D-Bus `(b0<<8)\|b1` (`1 km/h`); `0x1AB` B6..B7 10b (`*0.5 km/h`) | Primary D-Bus with automatic `can0` fallback |
+
+</details>
 
 ---
 
 ## BCM EEPROM Wear Protection & Fading
 
 Reverse-engineering of Gen5W_L's 3DHigh CAN stack (`AppSetup`) established two key hardware facts:
-- **No volatile preview command exists:** `0x4AD` (upper/single RGB & brightness) and `0x05F` (lower RGB & dual-zone select) are persistent USM setting writes forwarded by the MCU to the BCM. (Sound Mood Lamp `0x06B` / `0x4AE` is unsupported on 3DHigh / IONIQ 6.)
-- **The car's BCM/LIN LED modules already fade smoothly in hardware** (~300–500 ms PWM ramp on every single write), and the CAN protocol enforces a `120 ms` idle-reset frame after every write. `luce` therefore **never** spams multi-frame software crossfades over CAN — instead, it steps cleanly across adjacent hues and enforces strict per-zone cooldowns, hysteresis, and a rolling hourly TX cap:
+- **No volatile preview command exists:** `0x4AD` (upper/single RGB & brightness) and `0x05F` (lower RGB & dual-zone select) are persistent USM setting writes forwarded by the MCU to the BCM.
+- **The car's BCM/LIN LED modules already fade smoothly in hardware** (~300–500 ms PWM ramp on every single write), and the CAN protocol enforces a mandatory `120 ms` idle-reset frame after every write. `luce` therefore **never** spams multi-frame software crossfades over CAN — instead, it steps cleanly across adjacent hues and enforces strict per-zone cooldowns, hysteresis, and a rolling hourly TX cap:
 
 | Profile | Min Interval / Zone | RGB Distance Hysteresis | Speed Hysteresis | Hourly TX Budget | Wear Rating |
 |---|:---:|:---:|:---:|:---:|---|
@@ -134,13 +179,13 @@ scp -P 2222 <user>@<unit>:/usr/lib/libdbus-1.so.3.8.13 /tmp/gen5w-sysroot/lib/li
 
 ### 2. Installation & Usage
 
-Copy `dist/`, `qml/`, `scripts/`, and `systemd/` to the unit (or VM) over SSH:
+Copy `dist/`, `qml/`, `ui/`, `scripts/`, and `systemd/` to the unit (or VM) over SSH:
 
 ```sh
 # Zero-rootfs-edit install into /rw_data/luce (manual start)
 sh scripts/install.sh
 
-# Or also install & enable systemd unit (starts before AppManager on boot)
+# Or also install & enable systemd unit (starts after ioniqapp, before AppManager)
 sh scripts/install.sh --enable-systemd
 ```
 
@@ -150,11 +195,11 @@ Start, stop, or roll back anytime:
 # Start manually (defaults: mode=dual, profile=safe, bright_sync=0, port=8790)
 LUCE_MODE=dual LUCE_PROFILE=safe /rw_data/luce/luce-start.sh
 
-# If starting on an already-booted unit without rebooting, restart AppSetup once
-# so it loads the bind-mounted main.qml (AppLauncher respawns it automatically):
-kill -TERM $(pidof AppSetup)
+# If starting on an already-booted unit without rebooting, restart AppSetup & AppHomeScreen once
+# so they load the bind-mounted QML (AppLauncher respawns both automatically):
+kill -TERM $(pidof AppSetup) $(pidof AppHomeScreen)
 
-# Clean stop (restores original user color and unmounts all bind-mounts)
+# Clean stop (restores original user color and unmounts all 4 bind-mounts)
 /rw_data/luce/luce-stop.sh
 
 # Full uninstall / rollback to stock
@@ -165,27 +210,14 @@ sh scripts/rollback.sh
 
 ## Live Control API
 
-`luced` serves both a dark-mode live web dashboard at **`http://127.0.0.1:8790/`** and a lightweight HTTP API:
+In addition to the native 1920×720 touchscreen app (`LuceApp.qml`), `luced` serves a dark-mode web dashboard at **`http://127.0.0.1:8790/`** and a lightweight HTTP API:
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /` | Embedded web dashboard (mode switcher, wear profile, live RGB strip bars, bass/energy meters, TX/hr counter) |
-| `GET /status` | Full JSON telemetry (`mode`, `profile`, `speed_kmh`, `audio_active`, `audio_bass/mid/high`, `upper/lower_hex`, `tx_last_hour`, `drive_link`) |
-| `GET /mode?set=dual\|speed\|music\|off&profile=safe\|balanced\|pulse&bright_sync=0\|1` | Live mode, profile, and brightness-sync control |
-| `GET /sim?speed=120` · `GET /sim?clear=1` | Optional parked/bench speed simulation override |
-
-<details>
-<summary><strong>Example curl / wget commands</strong></summary>
-
-```sh
-wget -qO- "http://127.0.0.1:8790/status"
-wget -qO- "http://127.0.0.1:8790/mode?set=dual&profile=safe"
-wget -qO- "http://127.0.0.1:8790/mode?set=speed&profile=balanced&bright_sync=1"
-wget -qO- "http://127.0.0.1:8790/mode?set=music&profile=pulse"
-wget -qO- "http://127.0.0.1:8790/mode?set=off"
-```
-
-</details>
+| `GET /` | Embedded web dashboard (mode switcher, wear profile, live RGB strip bars, audio meters, EV telemetry) |
+| `GET /status` | Full JSON telemetry (`mode`, `profile`, `speed_kmh`, `ev_soc`, `ev_charging`, `ev_power_kw`, `active_alert`, `audio_*`, `upper/lower_hex`, `tx_last_hour`, `drive_link`) |
+| `GET /mode?set=dual\|speed\|music\|charge\|regen\|off&profile=safe\|balanced\|pulse&auto_charge=0\|1&regen_overlay=0\|1&alert_bsm=0\|1&alert_door=0\|1&alert_turn=0\|1&bright_sync=0\|1` | Live mode, feature toggles, and wear-profile control |
+| `GET /sim?speed=120` · `?charging=1&soc=35` · `?power=-75` · `?bsm=1` · `?door=1` · `?clear=1` | Optional parked/bench simulation hooks (also accessible from Tab 4 of `LuceApp.qml`) |
 
 ---
 
@@ -195,11 +227,14 @@ Verified end-to-end on the Gen5W_L QEMU/KVM VM (`CE_E.EUR.S5W_L.001.001.260128`,
 
 | Test | Input | Observed Result |
 |---|---|---|
-| **ABI & ISA Gate** | `scripts/build.sh` | `luced` (91 KB) & `libasound_module_pcm_tap.so` (28 KB): max `GLIBC 2.17` (`≤ 2.25`), **0 AVX/AVX2**, exact `@ALSA_0.9` symbols |
-| **Speed Sync** | Micom `0x8393` (`0 → 60 → 105 → 150 km/h`) | Exact CAN `0x04ad` TX: `(0,180,255)` Ice Blue → `(0,62,255)` Cobalt → `(232,0,254)` Magenta (`B=8`) → `(254,34,0)` Fiery Red-Orange (`B=10`), each with `+120 ms` idle reset |
+| **ABI & ISA Gate** | `scripts/build.sh` | `luced` (114 KB) & `libasound_module_pcm_tap.so` (28 KB): max `GLIBC 2.17` (`≤ 2.25`), **0 AVX/AVX2**, exact `@ALSA_0.9` symbols |
+| **Native Touchscreen App** | `AppHomeScreen` + `LuceApp.qml` | `luce` icon rendered on Home Grid; all 4 tabs opened & operated via touch with live RGB bars, toggles & TX telemetry |
+| **Speed Sync** | Micom `0x8393` (`0 → 60 → 105 → 150 km/h`) | Exact CAN `0x04ad` TX: `(0,180,255)` Ice Blue → `(0,62,255)` Cobalt → `(232,0,254)` Magenta (`B=8`) → `(254,34,0)` Fiery Red (`B=10`) + `+120 ms` idle resets |
 | **Music Sync (ALSA `extplug`)** | `aplay -D main_mixer` (`65 Hz` bass drop & `4.2+6.4 kHz` synth) | `rc=0`, `0` glitches/xruns, `>326,000` PCM frames tapped; bass drove `(130,0,255)` → `(232,0,254)` → `(255,0,72)`, treble drove `(58,255,198)` → `(255,191,123)` |
-| **Dual-Zone Combo** | `120 km/h` + live bass drop | Simultaneous independent `0x04ad` (upper) + `0x005f` (`d4=0x02` Dual-Lower Track Red `(254,0,30)`), each with `+120 ms` idle reset |
-| **Stability & Rollback** | Enforcing Smack + `luce-stop.sh` | **0 crashes**, **0 Smack denials**, all tmpfs bind-mounts & `/dev/shm/ambient_pcm_ring` removed cleanly |
+| **Charging Progress Glow** | `can0` `0x30B` (`VCMS_Rdy=1, DC=1`) + `0x30E` (`185 kW`) + `0x2FC` (`15% → 45% → 65% → 92%`) | Exact CAN `0x04ad` TX: `(254,0,30)` Red → `(255,191,123)` Amber → `(0,217,245)` Cyan → `(175,254,191)` Green-Mint + `B=5↔8` breathing |
+| **Regen / Accel Visualizer** | `can0` `0x253` + `0x2D8` (`-80 kW → 0 kW → +220 kW`) | Exact CAN TX: `(119,254,196)` Mint Green regen → `(0,180,255)` Ice Blue coast → `(254,0,30)` Track Red AWD pull |
+| **Safety Flashes (BCW & Door)** | `can0` `0x1BB` Left BCW + `0x411` Driver Door Open | Instant `0x04ad (254,0,30) B=10` on BCW; `(247,255,182)` + `0x005f (10,255,235) B=9` on Door Open; immediate recovery on clear |
+| **Stability & Rollback** | Enforcing Smack + `luce-stop.sh` | **0 crashes**, **0 Smack denials**, all 4 tmpfs bind-mounts & `/dev/shm/ambient_pcm_ring` removed cleanly |
 
 <details>
 <summary><strong>Repository Layout</strong></summary>
@@ -210,20 +245,26 @@ luce/
 │   ├── alsa_extplug_min.h     # Target-verified ALSA 1.2.1.2 extplug ABI
 │   ├── ambient_shm.h          # Lock-free 4-slot SPSC SHM ring header
 │   ├── dbus_min.h             # Minimal libdbus-1 ABI declarations
-│   └── palette.h              # Exact IONIQ 6 64-color LUT_9f3ca0 + LUT_9f39a0
+│   └── palette.h              # Exact IONIQ 6 64-color LUT_9f3ca0 + LUT_9f39a0 + EV/Regen maps
 ├── src/
 │   ├── pcm_tap.c              # Zero-glitch ALSA extplug plugin (libasound_module_pcm_tap.so)
-│   └── luced.c                # Pure C11 daemon (DSP, D-Bus, SocketCAN, wear guard, HTTP UI)
+│   └── luced.c                # Pure C11 daemon (DSP, D-Bus, SocketCAN can0/can1, priority engine, HTTP)
 ├── qml/
 │   └── luce_bridge.snippet.qml # AppSetup QML modelUsm bridge (tmpfs bind-mounted)
+├── ui/
+│   ├── LuceApp.qml            # Native 1920x720 Hyundai eco3.0 touchscreen app (Day/Night, IT/EN)
+│   ├── icon_luce.png          # Crisp 99x99 transparent RGBA Home Screen tile icon
+│   └── gen_luce_icon.py       # Zero-dependency stdlib icon generator
 ├── scripts/
 │   ├── build.sh               # Cross-compile + GLIBC/AVX verification gate
+│   ├── patch_home_qml.sh      # Pure POSIX sh HomeScreen QML patcher (coexists with ioniqApp)
 │   ├── install.sh             # Zero-rootfs install into /rw_data/luce
 │   ├── rollback.sh            # Complete uninstall to stock
 │   ├── luce-start.sh          # Runtime tmpfs bind-mounts + daemon launch
 │   └── luce-stop.sh           # Color restore + clean stop & unmount
 ├── systemd/
-│   └── luce.service           # Optional boot unit (Before=AppManager.service)
+│   └── luce.service           # Optional boot unit (After=ioniqapp.service, Before=AppManager.service)
+├── docs/screenshots/          # Live 1920x720 Gen5W_L VM screenshots
 ├── LICENSE                    # GPL-3.0-or-later
 └── README.md
 ```

@@ -177,6 +177,48 @@ static inline int music_to_color_idx(float energy, float bass_n, float mid_n,
     return map_hmc_idx(hmc, color_mode);
 }
 
+/*
+ * Charging Progress Glow by HV Battery SoC % (0..100%):
+ *   0..19%: Track Red        (43)
+ *  20..39%: Warm Coral-Red   (48)
+ *  40..54%: Warm Amber Gold  (60)
+ *  55..74%: Electric Cyan    ( 7)
+ *  75..87%: Aqua Mint        ( 5)
+ *  88..100%: Vivid Green-Mint( 3)
+ */
+static inline int charge_soc_to_color_idx(float soc_pct, int color_mode) {
+    int hmc;
+    if (soc_pct < 20.0f)      hmc = 43;
+    else if (soc_pct < 40.0f) hmc = 48;
+    else if (soc_pct < 55.0f) hmc = 60;
+    else if (soc_pct < 75.0f) hmc = 7;
+    else if (soc_pct < 88.0f) hmc = 5;
+    else                      hmc = 3;
+    return map_hmc_idx(hmc, color_mode);
+}
+
+/*
+ * Live EV Regen / Acceleration Visualizer from MG1 + MG2 signed power (kW):
+ *  <= -65 kW : Heavy Regen      -> Vivid Mint Green  ( 4)
+ *  <= -20 kW : Moderate Regen   -> Aqua Green        ( 5)
+ *  -19..+34  : Coast / Cruise   -> Calm Ice Blue     ( 8)
+ *  +35..+99  : Brisk Accel      -> Deep Cobalt       (15)
+ * +100..+159 : Hard Accel       -> Neon Magenta      (31)
+ * +160..+199 : Sport Pull       -> Fiery Orange-Red  (45)
+ * >= +200 kW : Full Send        -> Track Red         (43)
+ */
+static inline int power_kw_to_color_idx(int power_kw, int color_mode) {
+    int hmc;
+    if (power_kw <= -65)      hmc = 4;
+    else if (power_kw <= -20) hmc = 5;
+    else if (power_kw < 35)   hmc = 8;
+    else if (power_kw < 100)  hmc = 15;
+    else if (power_kw < 160)  hmc = 31;
+    else if (power_kw < 200)  hmc = 45;
+    else                      hmc = 43;
+    return map_hmc_idx(hmc, color_mode);
+}
+
 static inline int lut_distance_sq(int idx_a, int idx_b, int color_mode) {
     if (idx_a < 0 || idx_a > 63 || idx_b < 0 || idx_b > 63) return 999999;
     const rgb8_t *lut = active_lut(color_mode);

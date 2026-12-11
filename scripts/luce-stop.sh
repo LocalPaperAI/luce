@@ -4,6 +4,8 @@ set -eu
 
 RUN="/run/luce"
 MAIN_QML="/app/share/AppSetup/qml_eco3.0/main.qml"
+HOME_MENU_QML="/app/share/AppHomeScreen/qml_eco3.0/component/QMenuPageNoDrag.qml"
+HOME_MAIN_QML="/app/share/AppHomeScreen/qml_eco3.0/HomeScreen/QHMI_HomeScreenMain_Advanced.qml"
 ASOUND_CONF="/etc/asound.conf"
 PORT="${LUCE_PORT:-8790}"
 
@@ -21,13 +23,12 @@ if [ -f "$RUN/luced.pid" ] && kill -0 "$(cat "$RUN/luced.pid")" 2>/dev/null; the
     rm -f "$RUN/luced.pid"
 fi
 
-# 2. Unmount runtime bind-mounts
-if grep -q " $MAIN_QML " /proc/mounts 2>/dev/null; then
-    umount "$MAIN_QML" 2>/dev/null || umount -l "$MAIN_QML" 2>/dev/null || true
-fi
-if grep -q " $ASOUND_CONF " /proc/mounts 2>/dev/null; then
-    umount "$ASOUND_CONF" 2>/dev/null || umount -l "$ASOUND_CONF" 2>/dev/null || true
-fi
+# 2. Unmount runtime bind-mounts created by luce (only if backed by /run/luce)
+for target in "$HOME_MAIN_QML" "$HOME_MENU_QML" "$MAIN_QML" "$ASOUND_CONF"; do
+    if grep -q " $target " /proc/mounts 2>/dev/null; then
+        umount "$target" 2>/dev/null || umount -l "$target" 2>/dev/null || true
+    fi
+done
 
 rm -f /dev/shm/ambient_pcm_ring
 rm -rf "$RUN"
