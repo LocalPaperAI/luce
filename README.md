@@ -85,7 +85,7 @@
 |---|:---:|---|
 | Native 1920×720 Home Screen App (`LuceApp.qml`) | **VM Verified** | Custom `icon_luce.png` tile (`99003`), Day/Night `eco3.0`, IT/EN, coexists cleanly with `ioniqApp` |
 | Dual-Zone Sync (`Upper = Speed`, `Lower = Music`) | **VM Verified** | Independent `0x4AD` + `0x05F` (`d4=0x02`) CAN TX + `+120 ms` idle resets |
-| Speed Sync (`0 → 165+ km/h` + optional brightness) | **VM Verified** | System D-Bus `NotifySpeedValueEvent` (`0x8393`) + passive `can0` `0x1AB` (`*0.5 km/h`) fallback |
+| Speed Sync (`0 → 165+ km/h` + optional brightness) | **VM Verified** | Primary CAN `CLU_01_20MS_1` (`0x1AB`/`0x0681AA01`, `can0`/`can1`, km/h & mph) + `CLU11` (`0x4F1`) + smoothed D-Bus `0x8393` fallback |
 | Music Sync (3-band DSP + AGC + beat detection) | **VM Verified** | Lock-free ALSA `extplug` tap on `main_48k` (`CarPlay / AA / USB / BT`; `0` glitches) |
 | Charging Progress Glow (SoC % `red → amber → cyan → green`) | **VM Verified** | Live `VCMS 0x30B/0x30D` + `0x2FC` (`0.5%/LSB`) + `0x30E/0x3B7` kW + slow breathing pulse |
 | Regen / Acceleration Visualizer (live `MG1+MG2 kW`) | **VM Verified** | Signed 10-bit LE `0x253` + `0x2D8` (`-512..-1 kW` green regen, `+1..+510 kW` cyan→red accel) |
@@ -154,7 +154,7 @@ All bitfields below were statically proven from Gen5W_L x86-64 disassembly (`App
 | **Blind-Spot / Cross-Traffic / SEA** | `can0` | `0x1BB`/`0x06C1BA01`, `0x1E6`/`0x0781E501`, `0x1E7`/`0x0781E502` | `0x1BB`/`0x1E6` B4`[3:2]` L, B4`[5:4]` R; `0x1E7` RCCA/SEA | `>= 1` triggers instant Track Red (`B=10`) safety flash |
 | **Doors / Hood / Trunk** | `can0` + D-Bus | `0x411` (`ICU_02`), `0x414` (`ICU_05`), D-Bus `0x834B` & `0x8390(0x11)` | `0x411` FL B3`[1:0]`, FR B4`[3:2]`, Hood B5`[5:4]`, RL B6`[5:4]`, RR B7`[1:0]`; `0x414` Trunk B2`[5:4]` | `1` = open → Welcome Mint/Cyan (`B=9`) |
 | **Hazard Switch** (`ExtLamp_HzrdSwSta`) | `can1` | `0x413` (`ICU_04_200ms_high`) | B3`[3:2]` (2b) | `1` = hazard active → Amber accent |
-| **Vehicle Speed** | D-Bus + `can0` | D-Bus `0x8393` (`NotifySpeedValueEvent`) + `0x1AB`/`0x0681AA01` | D-Bus `(b0<<8)\|b1` (`1 km/h`); `0x1AB` B6..B7 10b (`*0.5 km/h`) | Primary D-Bus with automatic `can0` fallback |
+| **Vehicle Speed** (`CLU_DisSpdVal`) | `can0` / `can1` (+ D-Bus fallback) | `0x1AB`/`0x0681AA01` (`CLU_01_20MS_1`), `0x4F1` (`CLU11`), D-Bus `0x8393` | `0x1AB`: B6..B7 10b (`*0.5`), unit B3`[7:6]` (`0`=km/h, `1`=mph); `0x4F1`: B1..B2 9b (`*0.5`) | Primary digital cluster speed from CAN (`can0`/`can1`); smoothed D-Bus `0x8393` fallback only when CAN absent |
 
 </details>
 

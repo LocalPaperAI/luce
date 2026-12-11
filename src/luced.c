@@ -2,7 +2,11 @@
  * luced — luce v0.2: Hyundai IONIQ 6 Gen5W_L Reactive Ambient Light Daemon
  *
  * Verified live inputs:
- *   1. Vehicle Speed: System D-Bus NotifySpeedValueEvent (0x8393) + can0 0x1AB / 0x0681AA01 (*0.5 km/h)
+ *   1. Vehicle Speed:
+ *        - Primary: CAN CLU_01_20MS_1 (0x1AB 11-bit / 0x0681AA01 29-bit) on can0 & can1 (I-CAN):
+ *          CLU_DisSpdVal = (((B7 & 0x03) << 8) | B6) * 0.5, CLU_SpdUnitTyp = (B3 >> 6) & 0x03 (0=km/h, 1=mph)
+ *        - Gen2 CAN fallback: CLU11 (0x4F1) on can0 & can1: (((B2 & 0x01) << 8) | B1) * 0.5, unit=(B2>>1)&1
+ *        - Last-resort fallback: System D-Bus NotifySpeedValueEvent (0x8393) with 5-sample median + EMA smoothing
  *   2. Real-time Audio PCM: Lock-free 4-slot SHM ring (/dev/shm/ambient_pcm_ring) from ALSA extplug tap
  *   3. EV Battery SoC & AC/DC Charging:
  *        - SoC%: 0x2FC / 0x0BC2FA02 (B7 * 0.5%), fallback 0x237 / 0x08C23502 (B2 * 0.5%)
@@ -101,9 +105,15 @@ typedef struct {
     /* Speed state */
     float speed_kmh;
     float dbus_speed_kmh;
+    float dbus_speed_raw_kmh;
+    float dbus_med_ring[5];
+    int dbus_med_count;
+    int dbus_med_idx;
     float can_speed_kmh;
     uint64_t dbus_speed_ms;
     uint64_t can_speed_ms;
+    uint64_t can_clu01_ms;
+    const char *can_speed_bus;
     int sim_speed_active;
     float sim_speed_kmh;
     const char *speed_source;
@@ -199,6 +209,8 @@ typedef struct {
     int last_sent_lower;
     int last_sent_bright;
     float last_sent_speed;
+    float last_sent_lower_speed;
+    int prev_regen_overlay_active;
     uint64_t last_upper_tx_ms;
     uint64_t last_lower_tx_ms;
     uint64_t last_bright_tx_ms;
@@ -553,6 +565,36 @@ static int dbus_read_byte_array(DBusMessage *msg, const uint8_t **out_bytes, int
     return (*out_bytes != NULL && *out_len > 0);
 }
 
+static float filter_dbus_speed(app_state_t *st, float raw_kmh) {
+    st->dbus_speed_raw_kmh = raw_kmh;
+    st->dbus_med_ring[st->dbus_med_idx] = raw_kmh;
+    st->dbus_med_idx = (st->dbus_med_idx + 1) % 5;
+    if (st->dbus_med_count < 5) st->dbus_med_count++;
+
+    float tmp[5];
+    int n = st->dbus_med_count;
+    for (int i = 0; i < n; i++) tmp[i] = st->dbus_med_ring[i];
+    for (int i = 1; i < n; i++) {
+        float key = tmp[i];
+        int j = i - 1;
+        while (j >= 0 && tmp[j] > key) {
+            tmp[j + 1] = tmp[j];
+            j--;
+        }
+        tmp[j + 1] = key;
+    }
+    float med = tmp[n / 2];
+
+    if (st->dbus_speed_ms == 0) {
+        return med;
+    }
+    if (raw_kmh <= 0.5f && med <= 1.0f) {
+        return 0.0f;
+    }
+    /* Gentle EMA over the spike-rejected median so MICOM pulse jitter never flickers colors */
+    return st->dbus_speed_kmh + 0.20f * (med - st->dbus_speed_kmh);
+}
+
 static void poll_dbus_signals(DBusConnection **connp, app_state_t *st, uint64_t t_ms) {
     if (!*connp) {
         static uint64_t last_retry_ms = 0;
@@ -577,7 +619,7 @@ static void poll_dbus_signals(DBusConnection **connp, app_state_t *st, uint64_t 
             if (dbus_read_byte_array(msg, &bytes, &len) && len >= 2) {
                 uint16_t raw = ((uint16_t)bytes[0] << 8) | (uint16_t)bytes[1];
                 if (raw <= 350) {
-                    st->dbus_speed_kmh = (float)raw;
+                    st->dbus_speed_kmh = filter_dbus_speed(st, (float)raw);
                     st->dbus_speed_ms  = t_ms;
                 }
             }
@@ -615,17 +657,21 @@ static int open_can_socket(const char *ifname, int is_can1) {
     }
 
     if (is_can1) {
-        /* can1 (I-CAN): Hazard switch (0x413) */
-        struct can_filter f1[1] = {
-            { .can_id = 0x413, .can_mask = CAN_SFF_MASK }
+        /* can1 (I-CAN): Cluster display speed (CLU_01_20MS_1 + CLU11 fallback) + Hazard switch (0x413) */
+        struct can_filter f1[] = {
+            { .can_id = 0x1AB,                         .can_mask = CAN_SFF_MASK },
+            { .can_id = 0x0681AA01 | CAN_EFF_FLAG,     .can_mask = CAN_EFF_MASK | CAN_EFF_FLAG },
+            { .can_id = 0x4F1,                         .can_mask = CAN_SFF_MASK },
+            { .can_id = 0x413,                         .can_mask = CAN_SFF_MASK }
         };
         (void)setsockopt(fd, SOL_CAN_RAW, CAN_RAW_FILTER, f1, sizeof(f1));
     } else {
         /* can0: Both 11-bit (CAN_TYPE=2) and 29-bit extended (CAN_TYPE=3 3DHighExt) IDs */
         struct can_filter f0[] = {
-            /* Speed */
+            /* Speed (CLU_01_20MS_1 + Gen2 CLU11 fallback) */
             { .can_id = 0x1AB,                         .can_mask = CAN_SFF_MASK },
             { .can_id = 0x0681AA01 | CAN_EFF_FLAG,     .can_mask = CAN_EFF_MASK | CAN_EFF_FLAG },
+            { .can_id = 0x4F1,                         .can_mask = CAN_SFF_MASK },
             /* BCM Ambient feedback */
             { .can_id = 0x455,                         .can_mask = CAN_SFF_MASK },
             { .can_id = 0x3FD,                         .can_mask = CAN_SFF_MASK },
@@ -683,6 +729,38 @@ static int open_can_socket(const char *ifname, int is_can1) {
 #endif
 }
 
+static inline int decode_clu_01_speed(const uint8_t *d, uint8_t dlc, float *out_kmh) {
+    if (dlc < 8) return 0;
+    /* CLU_01_20MS_1 (0x1AB / 0x0681AA01):
+     *   CLU_DisSpdVal  = 10-bit Intel LE at bits 48..57 -> ((d[7] & 0x03) << 8) | d[6], scale 0.5
+     *   CLU_SpdUnitTyp = 2-bit at bits 30..31 -> (d[3] >> 6) & 0x03 (0=km/h, 1=mph)
+     *   0x3FE / 0x3FF  = invalid / error sentinel (511 after *0.5)
+     */
+    uint16_t raw = (uint16_t)(((d[7] & 0x03u) << 8) | d[6]);
+    if (raw >= 0x3FEu) return 0;
+    float spd = (float)raw * 0.5f;
+    uint8_t unit = (d[3] >> 6) & 0x03u;
+    if (unit == 1u) spd *= 1.609344f; /* mph -> km/h */
+    if (spd > 350.0f) return 0;
+    *out_kmh = spd;
+    return 1;
+}
+
+static inline int decode_clu11_speed(const uint8_t *d, uint8_t dlc, float *out_kmh) {
+    if (dlc < 3) return 0;
+    /* CLU11 (0x4F1, Gen2 fallback):
+     *   CF_Clu_Vanz     = 9-bit Intel LE at bits 8..16 -> ((d[2] & 0x01) << 8) | d[1], scale 0.5
+     *   CF_Clu_VanzUnit = bit 17 -> (d[2] >> 1) & 0x01 (0=km/h, 1=mph)
+     */
+    uint16_t raw = (uint16_t)(((d[2] & 0x01u) << 8) | d[1]);
+    if (raw >= 0x1FEu) return 0;
+    float spd = (float)raw * 0.5f;
+    if ((d[2] >> 1) & 0x01u) spd *= 1.609344f;
+    if (spd > 350.0f) return 0;
+    *out_kmh = spd;
+    return 1;
+}
+
 static inline int decode_signed_10bit_kw(const uint8_t *d, int *out_kw) {
     uint16_t raw = (uint16_t)d[5] | ((uint16_t)(d[6] & 0x03u) << 8);
     if (raw == 0x1FFu) return 0; /* sentinel: invalid */
@@ -706,22 +784,39 @@ static void poll_can_frames(int can_fd, int is_can1, app_state_t *st, uint64_t t
         uint32_t id = cf.can_id & (is_ext ? CAN_EFF_MASK : CAN_SFF_MASK);
         const uint8_t *d = cf.data;
 
-        if (is_can1) {
+        /* Cluster display speed can arrive on can0 (B/M-CAN gateway), can1 (I-CAN), or can2 */
+        if ((!is_ext && id == 0x1AB) || (is_ext && id == 0x0681AA01)) {
+            float spd = 0.0f;
+            if (decode_clu_01_speed(d, cf.can_dlc, &spd)) {
+                st->can_speed_kmh = spd;
+                st->can_speed_ms  = t_ms;
+                st->can_clu01_ms  = t_ms;
+                st->can_speed_bus = (is_can1 == 1) ? "can1" : ((is_can1 == 2) ? "can2" : "can0");
+            }
+            continue;
+        } else if (!is_ext && id == 0x4F1) {
+            if (st->can_clu01_ms == 0 || (t_ms - st->can_clu01_ms) >= 5000) {
+                float spd = 0.0f;
+                if (decode_clu11_speed(d, cf.can_dlc, &spd)) {
+                    st->can_speed_kmh = spd;
+                    st->can_speed_ms  = t_ms;
+                    st->can_speed_bus = (is_can1 == 1) ? "can1" : ((is_can1 == 2) ? "can2" : "can0");
+                }
+            }
+            continue;
+        }
+
+        if (is_can1 == 1) {
             if (!is_ext && id == 0x413 && cf.can_dlc >= 4) {
                 st->hazard_on = (((d[3] >> 2) & 0x03u) == 1u) ? 1 : 0;
             }
             continue;
         }
+        if (is_can1 != 0) {
+            continue;
+        }
 
-        if ((!is_ext && id == 0x1AB) || (is_ext && id == 0x0681AA01)) {
-            if (cf.can_dlc >= 8) {
-                uint16_t raw = (uint16_t)(((d[7] & 0x03u) << 8) | d[6]);
-                if (raw < 0x3FEu) {
-                    st->can_speed_kmh = (float)raw * 0.5f;
-                    st->can_speed_ms  = t_ms;
-                }
-            }
-        } else if (!is_ext && id == 0x455 && cf.can_dlc >= 6) {
+        if (!is_ext && id == 0x455 && cf.can_dlc >= 6) {
             st->bcm_seen = 1;
             int br = (d[0] & 0x1Fu);
             if (br > 0) br -= 1;
@@ -838,12 +933,16 @@ static void update_derived_inputs(app_state_t *st, uint64_t t_ms) {
     if (st->sim_speed_active) {
         st->speed_kmh    = st->sim_speed_kmh;
         st->speed_source = "sim";
+    } else if (st->can_speed_ms > 0 && (t_ms - st->can_speed_ms) < 5000) {
+        /* Prefer exact digital cluster display speed from CAN (CLU_01_20MS_1) over MICOM D-Bus pulse */
+        st->speed_kmh    = st->can_speed_kmh;
+        st->speed_source = st->can_speed_bus ? st->can_speed_bus : "can0";
     } else if (st->dbus_speed_ms > 0 && (t_ms - st->dbus_speed_ms) < 5000) {
         st->speed_kmh    = st->dbus_speed_kmh;
         st->speed_source = "dbus";
-    } else if (st->can_speed_ms > 0 && (t_ms - st->can_speed_ms) < 5000) {
+    } else if (st->can_speed_ms > 0) {
         st->speed_kmh    = st->can_speed_kmh;
-        st->speed_source = "can0";
+        st->speed_source = "can_stale";
     } else if (st->dbus_speed_ms > 0) {
         st->speed_kmh    = st->dbus_speed_kmh;
         st->speed_source = "dbus_stale";
@@ -1001,9 +1100,14 @@ static void evaluate_lighting(app_state_t *st, uint64_t t_ms) {
     uint64_t cooldown_ms = fast_event ? ALERT_FAST_COOLDOWN_MS : st->min_interval_ms;
     int changed = 0;
 
+    int regen_overlay_active = (!fast_event && !charging_now && st->regen_overlay && power_valid &&
+                                (power_now <= -35 || power_now >= 140) &&
+                                (st->mode == MODE_SPEED || st->mode == MODE_DUAL));
+
     /* Upper / Single zone check */
     if (target_upper != st->last_sent_upper || want_dual != st->cmd_is_dual) {
-        int pure_speed = (!fast_event && !charging_now && !power_valid &&
+        int pure_speed = (!fast_event && !charging_now && !regen_overlay_active &&
+                          !st->prev_regen_overlay_active &&
                           (st->mode == MODE_SPEED || st->mode == MODE_DUAL));
         int pass_hyst = fast_event || (st->last_sent_upper < 0) || (want_dual != st->cmd_is_dual) ||
                         (lut_distance_sq(target_upper, st->last_sent_upper, eff_cm) >= st->rgb_dist_sq_thresh);
@@ -1027,17 +1131,25 @@ static void evaluate_lighting(app_state_t *st, uint64_t t_ms) {
             }
         }
     }
+    st->prev_regen_overlay_active = regen_overlay_active;
 
     /* Lower zone check (only when dual-zone is active) */
     if (want_dual && target_lower != st->last_sent_lower) {
+        int pure_speed_lower = (!fast_event && !charging_now && st->mode == MODE_DUAL && !st->audio_active);
         int pass_hyst = fast_event || (st->last_sent_lower < 0) ||
                         (lut_distance_sq(target_lower, st->last_sent_lower, eff_cm) >= st->rgb_dist_sq_thresh);
+        if (pure_speed_lower && st->last_sent_lower >= 0) {
+            if (fabsf(st->speed_kmh - st->last_sent_lower_speed) < st->speed_hysteresis_kmh) {
+                pass_hyst = 0;
+            }
+        }
         if (pass_hyst) {
             if (st->last_lower_tx_ms == 0 || (t_ms - st->last_lower_tx_ms) >= cooldown_ms) {
-                st->cmd_lower        = target_lower;
-                st->cmd_is_dual      = 1;
-                st->last_sent_lower  = target_lower;
-                st->last_lower_tx_ms = t_ms;
+                st->cmd_lower             = target_lower;
+                st->cmd_is_dual           = 1;
+                st->last_sent_lower       = target_lower;
+                st->last_sent_lower_speed = st->speed_kmh;
+                st->last_lower_tx_ms      = t_ms;
                 st->tx_count_lower++;
                 record_hourly_tx(st, t_ms);
                 changed = 1;
@@ -1088,14 +1200,18 @@ static void trigger_mode_change(app_state_t *st, sync_mode_t new_mode) {
             st->cmd_is_dual      = 1;
             st->cmd_seq++;
         }
-        st->last_sent_upper  = -1;
-        st->last_sent_lower  = -1;
-        st->last_sent_bright = -1;
+        st->last_sent_upper        = -1;
+        st->last_sent_lower        = -1;
+        st->last_sent_bright       = -1;
+        st->last_sent_speed        = -999.0f;
+        st->last_sent_lower_speed  = -999.0f;
     } else {
-        st->last_sent_upper   = -1;
-        st->last_sent_lower   = -1;
-        st->last_sent_bright  = -1;
-        st->last_upper_tx_ms  = 0;
+        st->last_sent_upper        = -1;
+        st->last_sent_lower        = -1;
+        st->last_sent_bright       = -1;
+        st->last_sent_speed        = -999.0f;
+        st->last_sent_lower_speed  = -999.0f;
+        st->last_upper_tx_ms       = 0;
         st->last_lower_tx_ms  = 0;
         st->last_bright_tx_ms = 0;
         st->cmd_restore       = 0;
@@ -1313,10 +1429,14 @@ static void handle_http_client(int cfd, app_state_t *st, uint64_t t_ms) {
             st->last_lower_tx_ms  = 0;
         } else {
             if (query_get_str(query, "speed", sbuf, sizeof(sbuf))) {
-                st->sim_speed_kmh     = (float)atof(sbuf);
-                st->sim_speed_active  = 1;
-                st->sim_charge_active = 0;
-                st->sim_power_active  = 0;
+                st->sim_speed_kmh         = (float)atof(sbuf);
+                st->sim_speed_active      = 1;
+                st->sim_charge_active     = 0;
+                st->sim_power_active      = 0;
+                st->last_sent_speed       = -999.0f;
+                st->last_sent_lower_speed = -999.0f;
+                st->last_upper_tx_ms      = 0;
+                st->last_lower_tx_ms      = 0;
             }
             if (query_get_int(query, "charging", &ival)) {
                 st->sim_charge_active = ival ? 1 : 0;
@@ -1370,6 +1490,10 @@ static void handle_http_client(int cfd, app_state_t *st, uint64_t t_ms) {
             "  \"alert_door\": %s,\n"
             "  \"speed_kmh\": %.1f,\n"
             "  \"speed_source\": \"%s\",\n"
+            "  \"can_speed_kmh\": %.1f,\n"
+            "  \"can_speed_bus\": \"%s\",\n"
+            "  \"dbus_speed_kmh\": %.1f,\n"
+            "  \"dbus_speed_raw_kmh\": %.1f,\n"
             "  \"ev_soc\": %.1f,\n"
             "  \"ev_charging\": %s,\n"
             "  \"ev_dc_charging\": %s,\n"
@@ -1419,6 +1543,10 @@ static void handle_http_client(int cfd, app_state_t *st, uint64_t t_ms) {
             st->alert_bsm ? "true" : "false",
             st->alert_door ? "true" : "false",
             st->speed_kmh, st->speed_source ? st->speed_source : "none",
+            st->can_speed_ms > 0 ? st->can_speed_kmh : -1.0f,
+            st->can_speed_bus ? st->can_speed_bus : "none",
+            st->dbus_speed_ms > 0 ? st->dbus_speed_kmh : -1.0f,
+            st->dbus_speed_ms > 0 ? st->dbus_speed_raw_kmh : -1.0f,
             out_soc,
             out_chg ? "true" : "false",
             out_dc ? "true" : "false",
@@ -1510,16 +1638,19 @@ int main(int argc, char **argv) {
     st.alert_door       = 1;
     st.min_bright       = 3;
     st.max_bright       = 10;
-    st.speed_source     = "none";
-    st.active_alert     = "none";
-    st.ev_soc           = -1.0f;
-    st.cmd_is_dual      = 1;
-    st.cmd_upper        = 8;
-    st.cmd_lower        = 15;
-    st.cmd_bright       = 6;
-    st.last_sent_upper  = -1;
-    st.last_sent_lower  = -1;
-    st.last_sent_bright = -1;
+    st.speed_source          = "none";
+    st.can_speed_bus         = "none";
+    st.active_alert          = "none";
+    st.ev_soc                = -1.0f;
+    st.cmd_is_dual           = 1;
+    st.cmd_upper             = 8;
+    st.cmd_lower             = 15;
+    st.cmd_bright            = 6;
+    st.last_sent_upper       = -1;
+    st.last_sent_lower       = -1;
+    st.last_sent_bright      = -1;
+    st.last_sent_speed       = -999.0f;
+    st.last_sent_lower_speed = -999.0f;
     st.agc_peak         = 0.10f;
     apply_profile(&st, PROFILE_SAFE);
 
@@ -1586,18 +1717,20 @@ int main(int argc, char **argv) {
     st.shm = open_audio_shm(shm_path);
     int can0_fd = open_can_socket(can_if, 0);
     int can1_fd = open_can_socket(can1_if, 1);
+    int can2_fd = open_can_socket("can2", 2);
 
 #ifndef NO_DBUS
     DBusConnection *dbus_conn = dbus_try_connect();
 #endif
 
     fprintf(stderr,
-        "luced: started on %s:%d mode=%s profile=%s (%llums) shm=%s can0=%s can1=%s dbus=%s\n",
+        "luced: started on %s:%d mode=%s profile=%s (%llums) shm=%s can0=%s can1=%s can2=%s dbus=%s\n",
         bind_ip, port, mode_name(st.mode), profile_name(st.profile),
         (unsigned long long)st.min_interval_ms,
         st.shm ? "ok" : "none",
         can0_fd >= 0 ? can_if : "none",
         can1_fd >= 0 ? can1_if : "none",
+        can2_fd >= 0 ? "can2" : "none",
 #ifndef NO_DBUS
         dbus_conn ? "ok" : "pending"
 #else
@@ -1606,13 +1739,24 @@ int main(int argc, char **argv) {
     );
     fflush(stderr);
 
+    uint64_t last_can_retry_ms = 0;
+
     while (!g_stop) {
-        struct pollfd pfds[3];
+        uint64_t loop_ms = now_ms();
+        if ((can0_fd < 0 || can1_fd < 0 || (can2_fd < 0 && st.can_speed_ms == 0)) &&
+            (loop_ms - last_can_retry_ms) > 5000) {
+            last_can_retry_ms = loop_ms;
+            if (can0_fd < 0) can0_fd = open_can_socket(can_if, 0);
+            if (can1_fd < 0) can1_fd = open_can_socket(can1_if, 1);
+            if (can2_fd < 0 && st.can_speed_ms == 0) can2_fd = open_can_socket("can2", 2);
+        }
+
+        struct pollfd pfds[4];
         int nfds = 0;
         pfds[nfds].fd     = http_fd;
         pfds[nfds].events = POLLIN;
         nfds++;
-        int can0_idx = -1, can1_idx = -1;
+        int can0_idx = -1, can1_idx = -1, can2_idx = -1;
         if (can0_fd >= 0) {
             can0_idx = nfds;
             pfds[nfds].fd = can0_fd; pfds[nfds].events = POLLIN; nfds++;
@@ -1620,6 +1764,10 @@ int main(int argc, char **argv) {
         if (can1_fd >= 0) {
             can1_idx = nfds;
             pfds[nfds].fd = can1_fd; pfds[nfds].events = POLLIN; nfds++;
+        }
+        if (can2_fd >= 0) {
+            can2_idx = nfds;
+            pfds[nfds].fd = can2_fd; pfds[nfds].events = POLLIN; nfds++;
         }
 
         int rc = poll(pfds, (nfds_t)nfds, TICK_MS);
@@ -1639,6 +1787,9 @@ int main(int argc, char **argv) {
             if (can1_idx >= 0 && (pfds[can1_idx].revents & POLLIN)) {
                 poll_can_frames(can1_fd, 1, &st, t_ms);
             }
+            if (can2_idx >= 0 && (pfds[can2_idx].revents & POLLIN)) {
+                poll_can_frames(can2_fd, 2, &st, t_ms);
+            }
         }
 
 #ifndef NO_DBUS
@@ -1651,6 +1802,7 @@ int main(int argc, char **argv) {
     close(http_fd);
     if (can0_fd >= 0) close(can0_fd);
     if (can1_fd >= 0) close(can1_fd);
+    if (can2_fd >= 0) close(can2_fd);
 #ifndef NO_DBUS
     if (dbus_conn) dbus_connection_unref(dbus_conn);
 #endif
