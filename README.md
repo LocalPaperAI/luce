@@ -46,9 +46,10 @@
 </p>
 
 <details>
-<summary><strong>View Live Telemetry & Bench Test tab screenshot</strong></summary>
+<summary><strong>View Live Telemetry & Persistent Language Settings screenshots</strong></summary>
 <p align="center">
-  <img src="docs/screenshots/tab_telemetry.png" alt="luce Live CAN/DSP Telemetry & Bench Test" width="85%" />
+  <img src="docs/screenshots/tab_telemetry.png" alt="luce Live CAN/DSP Telemetry & Bench Test" width="49%" />
+  <img src="docs/screenshots/tab_settings.png" alt="luce Persistent Italiano / English Settings" width="49%" />
 </p>
 </details>
 
@@ -216,7 +217,8 @@ In addition to the native 1920×720 touchscreen app (`LuceApp.qml`), `luced` ser
 |---|---|
 | `GET /` | Embedded web dashboard (mode switcher, wear profile, live RGB strip bars, audio meters, EV telemetry) |
 | `GET /status` | Full JSON telemetry (`mode`, `profile`, `speed_kmh`, `ev_soc`, `ev_charging`, `ev_power_kw`, `active_alert`, `audio_*`, `upper/lower_hex`, `tx_last_hour`, `drive_link`) |
-| `GET /mode?set=dual\|speed\|music\|charge\|regen\|off&profile=safe\|balanced\|pulse&auto_charge=0\|1&regen_overlay=0\|1&alert_bsm=0\|1&alert_door=0\|1&alert_turn=0\|1&bright_sync=0\|1` | Live mode, feature toggles, and wear-profile control |
+| `GET /mode?set=dual\|speed\|music\|charge\|regen\|off&profile=safe\|balanced\|pulse&auto_charge=0\|1&regen_overlay=0\|1&alert_bsm=0\|1&alert_door=0\|1&alert_turn=0\|1&bright_sync=0\|1` | Live mode, feature toggles, and wear-profile control (auto-saved to `/rw_data/luce/settings.conf`) |
+| `GET /settings?lang=it\|en` | Persist UI language (`Italiano` / `English`) across reboots in `/rw_data/luce/settings.conf` |
 | `GET /sim?speed=120` · `?charging=1&soc=35` · `?power=-75` · `?bsm=1` · `?door=1` · `?clear=1` | Optional parked/bench simulation hooks (also accessible from Tab 4 of `LuceApp.qml`) |
 
 ---

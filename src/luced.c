@@ -81,6 +81,8 @@ typedef enum {
 
 typedef struct {
     /* Configuration */
+    char lang[8];
+    const char *settings_path;
     sync_mode_t mode;
     wear_profile_t profile;
     int bright_sync;
@@ -271,6 +273,70 @@ static void apply_profile(app_state_t *st, wear_profile_t p) {
             st->max_tx_per_hour      = 7200;
             break;
     }
+}
+
+static void save_settings(const app_state_t *st) {
+    if (!st->settings_path || !st->settings_path[0]) return;
+    char tmp[320];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", st->settings_path);
+    FILE *f = fopen(tmp, "w");
+    if (!f) return;
+    fprintf(f,
+        "lang=%s\n"
+        "mode=%s\n"
+        "profile=%s\n"
+        "bright_sync=%d\n"
+        "auto_charge=%d\n"
+        "regen_overlay=%d\n"
+        "alert_turn=%d\n"
+        "alert_bsm=%d\n"
+        "alert_door=%d\n",
+        st->lang[0] ? st->lang : "it",
+        mode_name(st->mode),
+        profile_name(st->profile),
+        st->bright_sync,
+        st->auto_charge,
+        st->regen_overlay,
+        st->alert_turn,
+        st->alert_bsm,
+        st->alert_door);
+    fclose(f);
+    (void)chmod(tmp, 0644);
+    (void)rename(tmp, st->settings_path);
+}
+
+static void load_settings(app_state_t *st) {
+    if (!st->settings_path || !st->settings_path[0]) return;
+    FILE *f = fopen(st->settings_path, "r");
+    if (!f) return;
+    char line[128];
+    while (fgets(line, sizeof(line), f)) {
+        char *nl = strpbrk(line, "\r\n");
+        if (nl) *nl = '\0';
+        char *eq = strchr(line, '=');
+        if (!eq) continue;
+        *eq++ = '\0';
+        if (strcmp(line, "lang") == 0) {
+            snprintf(st->lang, sizeof(st->lang), "%s", (strcmp(eq, "en") == 0) ? "en" : "it");
+        } else if (strcmp(line, "mode") == 0) {
+            if (strcmp(eq, "off") == 0)         st->mode = MODE_OFF;
+            else if (strcmp(eq, "speed") == 0)  st->mode = MODE_SPEED;
+            else if (strcmp(eq, "music") == 0)  st->mode = MODE_MUSIC;
+            else if (strcmp(eq, "dual") == 0)   st->mode = MODE_DUAL;
+            else if (strcmp(eq, "charge") == 0) st->mode = MODE_CHARGE;
+            else if (strcmp(eq, "regen") == 0)  st->mode = MODE_REGEN;
+        } else if (strcmp(line, "profile") == 0) {
+            if (strcmp(eq, "safe") == 0)          apply_profile(st, PROFILE_SAFE);
+            else if (strcmp(eq, "balanced") == 0) apply_profile(st, PROFILE_BALANCED);
+            else if (strcmp(eq, "pulse") == 0)    apply_profile(st, PROFILE_PULSE);
+        } else if (strcmp(line, "bright_sync") == 0)   st->bright_sync = atoi(eq) ? 1 : 0;
+        else if (strcmp(line, "auto_charge") == 0)     st->auto_charge = atoi(eq) ? 1 : 0;
+        else if (strcmp(line, "regen_overlay") == 0)   st->regen_overlay = atoi(eq) ? 1 : 0;
+        else if (strcmp(line, "alert_turn") == 0)      st->alert_turn = atoi(eq) ? 1 : 0;
+        else if (strcmp(line, "alert_bsm") == 0)       st->alert_bsm = atoi(eq) ? 1 : 0;
+        else if (strcmp(line, "alert_door") == 0)      st->alert_door = atoi(eq) ? 1 : 0;
+    }
+    fclose(f);
 }
 
 static int hourly_tx_count(app_state_t *st, uint64_t t_ms) {
@@ -1207,6 +1273,9 @@ static void handle_http_client(int cfd, app_state_t *st, uint64_t t_ms) {
         if (query_get_int(query, "alert_door", &ival))    st->alert_door = ival ? 1 : 0;
         if (query_get_int(query, "min_bright", &ival) && ival >= 1 && ival <= 10) st->min_bright = ival;
         if (query_get_int(query, "max_bright", &ival) && ival >= 1 && ival <= 10) st->max_bright = ival;
+        if (query_get_str(query, "lang", val, sizeof(val))) {
+            snprintf(st->lang, sizeof(st->lang), "%s", (strcmp(val, "en") == 0) ? "en" : "it");
+        }
         if (query_get_str(query, "set", val, sizeof(val))) {
             if (strcmp(val, "off") == 0)         trigger_mode_change(st, MODE_OFF);
             else if (strcmp(val, "speed") == 0)  trigger_mode_change(st, MODE_SPEED);
@@ -1215,11 +1284,20 @@ static void handle_http_client(int cfd, app_state_t *st, uint64_t t_ms) {
             else if (strcmp(val, "charge") == 0) trigger_mode_change(st, MODE_CHARGE);
             else if (strcmp(val, "regen") == 0)  trigger_mode_change(st, MODE_REGEN);
         }
+        save_settings(st);
         evaluate_lighting(st, t_ms);
         int len = snprintf(body, sizeof(body),
-            "{\"ok\":true,\"mode\":\"%s\",\"profile\":\"%s\",\"min_interval_ms\":%llu,\"seq\":%llu}\n",
-            mode_name(st->mode), profile_name(st->profile),
+            "{\"ok\":true,\"lang\":\"%s\",\"mode\":\"%s\",\"profile\":\"%s\",\"min_interval_ms\":%llu,\"seq\":%llu}\n",
+            st->lang, mode_name(st->mode), profile_name(st->profile),
             (unsigned long long)st->min_interval_ms, (unsigned long long)st->cmd_seq);
+        send_http(cfd, 200, "application/json", body, (size_t)len);
+    } else if (strcmp(target, "/settings") == 0 || strcmp(target, "/api/settings/lang") == 0) {
+        char val[32];
+        if (query_get_str(query, "lang", val, sizeof(val))) {
+            snprintf(st->lang, sizeof(st->lang), "%s", (strcmp(val, "en") == 0) ? "en" : "it");
+            save_settings(st);
+        }
+        int len = snprintf(body, sizeof(body), "{\"ok\":true,\"lang\":\"%s\"}\n", st->lang);
         send_http(cfd, 200, "application/json", body, (size_t)len);
     } else if (strcmp(target, "/sim") == 0) {
         int ival = 0;
@@ -1278,6 +1356,7 @@ static void handle_http_client(int cfd, app_state_t *st, uint64_t t_ms) {
 
         int len = snprintf(body, sizeof(body),
             "{\n"
+            "  \"lang\": \"%s\",\n"
             "  \"mode\": \"%s\",\n"
             "  \"profile\": \"%s\",\n"
             "  \"color_mode\": %d,\n"
@@ -1330,7 +1409,7 @@ static void handle_http_client(int cfd, app_state_t *st, uint64_t t_ms) {
             "  \"max_tx_per_hour\": %d,\n"
             "  \"tx_rate_limited\": %llu\n"
             "}\n",
-            mode_name(st->mode), profile_name(st->profile), st->color_mode,
+            st->lang, mode_name(st->mode), profile_name(st->profile), st->color_mode,
             (st->min_interval_ms >= 1000) ? "true" : "false",
             (unsigned long long)st->min_interval_ms,
             st->bright_sync ? "true" : "false",
@@ -1411,6 +1490,7 @@ static void usage(const char *argv0) {
         "  --bind <ip>                                 HTTP bind address (default: 127.0.0.1)\n"
         "  --can <ifname>                              Primary SocketCAN iface (default: can0)\n"
         "  --can1 <ifname>                             Optional I-CAN iface for hazard (default: can1)\n"
+        "  --settings <path>                           Persistent settings file (default: /rw_data/luce/settings.conf)\n"
         "  --shm <path>                                PCM tap SHM path (default: %s)\n",
         argv0, AMBIENT_SHM_PATH);
 }
@@ -1418,6 +1498,8 @@ static void usage(const char *argv0) {
 int main(int argc, char **argv) {
     app_state_t st;
     memset(&st, 0, sizeof(st));
+    snprintf(st.lang, sizeof(st.lang), "it");
+    st.settings_path    = "/rw_data/luce/settings.conf";
     st.mode             = MODE_DUAL;
     st.color_mode       = 1;
     st.bright_sync      = 0;
@@ -1447,6 +1529,14 @@ int main(int argc, char **argv) {
     const char *can1_if  = "can1";
     const char *shm_path = AMBIENT_SHM_PATH;
 
+    /* Load persisted settings first, then let explicit CLI flags override */
+    for (int i = 1; i < argc - 1; i++) {
+        if (strcmp(argv[i], "--settings") == 0) {
+            st.settings_path = argv[i + 1];
+        }
+    }
+    load_settings(&st);
+
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--mode") == 0 && i + 1 < argc) {
             const char *m = argv[++i];
@@ -1473,6 +1563,8 @@ int main(int argc, char **argv) {
             can_if = argv[++i];
         } else if (strcmp(argv[i], "--can1") == 0 && i + 1 < argc) {
             can1_if = argv[++i];
+        } else if (strcmp(argv[i], "--settings") == 0 && i + 1 < argc) {
+            st.settings_path = argv[++i];
         } else if (strcmp(argv[i], "--shm") == 0 && i + 1 < argc) {
             shm_path = argv[++i];
         } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {

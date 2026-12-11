@@ -19,9 +19,9 @@ SNIPPET="$BASE/luce_bridge.snippet.qml"
 PATCH_HOME="$BASE/patch_home_qml.sh"
 DAEMON="$BASE/luced"
 
-MODE="${LUCE_MODE:-dual}"
-PROFILE="${LUCE_PROFILE:-safe}"
-BRIGHT_SYNC="${LUCE_BRIGHT_SYNC:-0}"
+MODE="${LUCE_MODE:-}"
+PROFILE="${LUCE_PROFILE:-}"
+BRIGHT_SYNC="${LUCE_BRIGHT_SYNC:-}"
 PORT="${LUCE_PORT:-8790}"
 
 smack_open() {
@@ -130,11 +130,11 @@ fi
 smack_open "$TAP_SO"
 smack_open "$DAEMON"
 
-"$DAEMON" \
-    --mode "$MODE" \
-    --profile "$PROFILE" \
-    --bright-sync "$BRIGHT_SYNC" \
-    --port "$PORT" \
-    >> "$RUN/luced.log" 2>&1 &
+set -- --port "$PORT" --settings "$BASE/settings.conf"
+[ -n "$MODE" ]        && set -- "$@" --mode "$MODE"
+[ -n "$PROFILE" ]     && set -- "$@" --profile "$PROFILE"
+[ -n "$BRIGHT_SYNC" ] && set -- "$@" --bright-sync "$BRIGHT_SYNC"
+
+"$DAEMON" "$@" >> "$RUN/luced.log" 2>&1 &
 echo $! > "$RUN/luced.pid"
-echo "luce started (pid $!, mode=$MODE, profile=$PROFILE, port=$PORT)"
+echo "luce started (pid $!, port=$PORT, settings=$BASE/settings.conf)"

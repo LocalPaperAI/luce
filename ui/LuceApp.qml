@@ -51,7 +51,7 @@ Rectangle {
     signal closeRequested()
 
     property string apiBase: "http://127.0.0.1:8790"
-    property int currentTab: 0 // 0=Modes, 1=Alerts & Effects, 2=BCM Safety, 3=Telemetry & Test
+    property int currentTab: 0 // 0=Modes, 1=Alerts & Effects, 2=BCM Safety, 3=Telemetry & Test, 4=Settings
     property bool backendOnline: false
     property bool isDestroyed: false
     property bool statusInFlight: false
@@ -138,6 +138,7 @@ Rectangle {
     function applyStatus(d) {
         if (!d) return;
         backendOnline = true;
+        if (d.lang === "en" || d.lang === "it") appLang = d.lang;
         if (d.mode !== undefined) curMode = d.mode;
         if (d.profile !== undefined) curProfile = d.profile;
         if (d.eeprom_safe !== undefined) eepromSafe = !!d.eeprom_safe;
@@ -230,6 +231,13 @@ Rectangle {
         xhr.send();
     }
 
+    function setLanguage(langCode) {
+        if (langCode !== "it" && langCode !== "en") return;
+        appLang = langCode;
+        sendCmd("/settings?lang=" + langCode,
+                langCode === "en" ? "Language set to English." : "Lingua impostata su Italiano.");
+    }
+
     Timer {
         id: statusWatchdog
         interval: 2500
@@ -318,7 +326,7 @@ Rectangle {
                     id: langMa; anchors.fill: parent
                     onClicked: {
                         playBeep();
-                        appLang = (appLang === "it") ? "en" : "it";
+                        setLanguage(appLang === "it" ? "en" : "it");
                     }
                 }
             }
@@ -378,7 +386,7 @@ Rectangle {
     }
 
     // =========================================================================
-    // LEFT CATEGORY RAIL (x: 0..380, y: 180..720) — 4 Hyundai eco3.0 Tabs
+    // LEFT CATEGORY RAIL (x: 0..380, y: 180..720) — 5 Hyundai eco3.0 Tabs
     // =========================================================================
     Rectangle {
         id: leftRail
@@ -393,13 +401,14 @@ Rectangle {
             Repeater {
                 model: [
                     { title: tr("Modalità", "Modes"), sub: tr("Dual, velocità, musica, EV", "Dual, speed, music, EV") },
-                    { title: tr("Avvisi & Effetti", "Alerts & Effects"), sub: tr("Ricarica, regen, frecce, BSM", "Charge, regen, turn, BSM") },
+                    { title: tr("Avvisi & Effetti", "Alerts & Effects"), sub: tr("Ricarica, regen, BSM, porte", "Charge, regen, BSM, doors") },
                     { title: tr("Protezione BCM", "BCM Safety"), sub: tr("Profilo EEPROM e limiti TX", "EEPROM wear & TX budget") },
-                    { title: tr("Telemetria & Test", "Telemetry & Test"), sub: tr("Dati live CAN/DSP e test", "Live CAN/DSP & bench test") }
+                    { title: tr("Telemetria & Test", "Telemetry & Test"), sub: tr("Dati live CAN/DSP e test", "Live CAN/DSP & bench test") },
+                    { title: tr("Impostazioni", "Settings"), sub: tr("Lingua e info app", "Language & app info") }
                 ]
                 delegate: Rectangle {
                     width: 378
-                    height: 122
+                    height: 108
                     property bool active: appRoot.currentTab === index
                     color: tabMa.pressed ? cRowPressed : (active ? cRailActiveBg : "transparent")
 
@@ -407,13 +416,13 @@ Rectangle {
                         anchors.verticalCenter: parent.verticalCenter
                         anchors.left: parent.left; anchors.leftMargin: 30
                         anchors.right: parent.right; anchors.rightMargin: 20
-                        spacing: 4
+                        spacing: 3
 
                         Text {
                             text: modelData.title
                             color: parent.parent.active ? cAccent : cText
                             font.family: parent.parent.active ? "HKMC_FONT_B" : "HKMC_FONT_R"
-                            font.pixelSize: 33
+                            font.pixelSize: 31
                             elide: Text.ElideRight
                             width: parent.width
                         }
@@ -422,7 +431,7 @@ Rectangle {
                             color: parent.parent.active ? cAccent : cTextSub
                             opacity: parent.parent.active ? 0.85 : 1.0
                             font.family: "HKMC_FONT_R"
-                            font.pixelSize: 21
+                            font.pixelSize: 20
                             elide: Text.ElideRight
                             width: parent.width
                         }
@@ -1013,6 +1022,163 @@ Rectangle {
                                     sendCmd(modelData.q, modelData.label);
                                 }
                             }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ---------------- TAB 4: SETTINGS (PERSISTENT LANGUAGE + APP INFO) ----------------
+        Item {
+            anchors.fill: parent
+            anchors.margins: 28
+            visible: currentTab === 4
+
+            Column {
+                anchors.fill: parent
+                spacing: 0
+
+                Item {
+                    width: parent.width; height: 64
+                    Text {
+                        anchors.left: parent.left; anchors.leftMargin: 12
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: tr("Lingua interfaccia", "Interface Language")
+                        color: cTextStrong
+                        font.family: "HKMC_FONT_B"
+                        font.pixelSize: 30
+                    }
+                }
+
+                Rectangle {
+                    width: parent.width; height: 112; radius: 14
+                    property bool selected: appLang === "it"
+                    color: langItMa.pressed ? cRowPressed : (selected ? cRailActiveBg : cCardBg)
+                    border.color: selected ? cAccent : cDivider
+                    border.width: selected ? 2 : 1
+
+                    Rectangle {
+                        id: radioIt
+                        anchors.left: parent.left; anchors.leftMargin: 32
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 40; height: 40; radius: 20
+                        color: "transparent"
+                        border.color: parent.selected ? cAccent : cBtnBorder
+                        border.width: parent.selected ? 3 : 2
+                        Rectangle {
+                            visible: parent.parent.selected
+                            anchors.centerIn: parent
+                            width: 20; height: 20; radius: 10
+                            color: cAccent
+                        }
+                    }
+
+                    Column {
+                        anchors.left: radioIt.right; anchors.leftMargin: 24
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: 2
+                        Text {
+                            text: "Italiano"
+                            color: parent.parent.selected ? cAccent : cTextStrong
+                            font.family: parent.parent.selected ? "HKMC_FONT_B" : "HKMC_FONT_R"
+                            font.pixelSize: 34
+                        }
+                        Text {
+                            text: "Italian"
+                            color: cTextSub
+                            font.family: "HKMC_FONT_R"
+                            font.pixelSize: 22
+                        }
+                    }
+
+                    MouseArea {
+                        id: langItMa; anchors.fill: parent
+                        onClicked: { playBeep(); setLanguage("it"); }
+                    }
+                }
+
+                Item { width: 1; height: 14 }
+
+                Rectangle {
+                    width: parent.width; height: 112; radius: 14
+                    property bool selected: appLang === "en"
+                    color: langEnMa.pressed ? cRowPressed : (selected ? cRailActiveBg : cCardBg)
+                    border.color: selected ? cAccent : cDivider
+                    border.width: selected ? 2 : 1
+
+                    Rectangle {
+                        id: radioEn
+                        anchors.left: parent.left; anchors.leftMargin: 32
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 40; height: 40; radius: 20
+                        color: "transparent"
+                        border.color: parent.selected ? cAccent : cBtnBorder
+                        border.width: parent.selected ? 3 : 2
+                        Rectangle {
+                            visible: parent.parent.selected
+                            anchors.centerIn: parent
+                            width: 20; height: 20; radius: 10
+                            color: cAccent
+                        }
+                    }
+
+                    Column {
+                        anchors.left: radioEn.right; anchors.leftMargin: 24
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: 2
+                        Text {
+                            text: "English"
+                            color: parent.parent.selected ? cAccent : cTextStrong
+                            font.family: parent.parent.selected ? "HKMC_FONT_B" : "HKMC_FONT_R"
+                            font.pixelSize: 34
+                        }
+                        Text {
+                            text: "Inglese"
+                            color: cTextSub
+                            font.family: "HKMC_FONT_R"
+                            font.pixelSize: 22
+                        }
+                    }
+
+                    MouseArea {
+                        id: langEnMa; anchors.fill: parent
+                        onClicked: { playBeep(); setLanguage("en"); }
+                    }
+                }
+
+                Item { width: 1; height: 26 }
+
+                Rectangle {
+                    width: parent.width; height: 146; radius: 14
+                    color: cCardBg
+                    border.color: cDivider; border.width: 1
+
+                    Column {
+                        anchors.left: parent.left; anchors.leftMargin: 28
+                        anchors.right: parent.right; anchors.rightMargin: 28
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: 8
+
+                        Text {
+                            text: tr("Informazioni app", "App Information")
+                            color: cTextStrong
+                            font.family: "HKMC_FONT_B"
+                            font.pixelSize: 28
+                        }
+                        Text {
+                            text: "luce v0.2  ·  Hyundai IONIQ 6 Gen5W_L 260128  ·  GPL-3.0"
+                            color: cTextSub
+                            font.family: "HKMC_FONT_R"
+                            font.pixelSize: 22
+                        }
+                        Text {
+                            text: tr("Lingua, modalità, profilo BCM e avvisi vengono salvati automaticamente in /rw_data/luce/settings.conf.",
+                                     "Language, mode, BCM profile, and alert toggles are persisted automatically in /rw_data/luce/settings.conf.")
+                            color: cTextSub
+                            font.family: "HKMC_FONT_R"
+                            font.pixelSize: 20
+                            wrapMode: Text.WordWrap
+                            width: parent.width
                         }
                     }
                 }

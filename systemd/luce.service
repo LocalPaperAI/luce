@@ -8,9 +8,6 @@ Before=AppManager.service multi-user.target
 Type=forking
 PIDFile=/run/luce/luced.pid
 Environment=LUCE_BASE=/rw_data/luce
-Environment=LUCE_MODE=dual
-Environment=LUCE_PROFILE=safe
-Environment=LUCE_BRIGHT_SYNC=0
 Environment=LUCE_PORT=8790
 ExecStart=/rw_data/luce/luce-start.sh
 ExecStop=/rw_data/luce/luce-stop.sh
