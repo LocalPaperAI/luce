@@ -106,6 +106,9 @@ if [ -x "$PATCH_HOME" ] && [ -f "$BASE/ui/LuceApp.qml" ] && [ -f "$HOME_MENU_QML
     smack_open "$BASE/ui"
     smack_open "$BASE/ui/LuceApp.qml"
     smack_open "$BASE/ui/icon_luce.png"
+    [ -f "$BASE/ui/cabin_bg.png" ] && smack_open "$BASE/ui/cabin_bg.png"
+    [ -f "$BASE/ui/cabin_mask_upper.png" ] && smack_open "$BASE/ui/cabin_mask_upper.png"
+    [ -f "$BASE/ui/cabin_mask_lower.png" ] && smack_open "$BASE/ui/cabin_mask_lower.png"
     if ! grep -q "LUCE_HOME_TILE_START" "$HOME_MENU_QML" || ! grep -q "LUCE_HOME_LOADER_START" "$HOME_MAIN_QML"; then
         if "$PATCH_HOME" "$HOME_MENU_QML" "$RUN/QMenuPageNoDrag.qml" \
                          "$HOME_MAIN_QML" "$RUN/QHMI_HomeScreenMain_Advanced.qml" \

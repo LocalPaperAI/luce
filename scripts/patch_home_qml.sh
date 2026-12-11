@@ -42,8 +42,12 @@ else
             }
         }
     }
-    onPageModelChanged: recomputeLuceSlot()
-    onEnableLuceTileChanged: recomputeLuceSlot()
+    Connections {
+        target: root
+        ignoreUnknownSignals: true
+        onPageModelChanged: root.recomputeLuceSlot()
+        onEnableLuceTileChanged: root.recomputeLuceSlot()
+    }
     /* === LUCE_HOME_TILE_END === */
 EOF
         elif [ "$did_tile" -eq 0 ] && [ "$line" = "        property bool atPressState: true" ]; then
@@ -54,24 +58,27 @@ EOF
             if (!root.enableLuceTile || (model.visible === true)) return;
             var sA = (typeof root.ioniqControlSlot === "number") ? root.ioniqControlSlot : -1;
             var sB = (typeof root.ioniqTermSlot === "number") ? root.ioniqTermSlot : -1;
+            if (root.luceTileSlot === sA || root.luceTileSlot === sB) {
+                root.luceTileSlot = -1;
+            }
             if (index === sA || index === sB) return;
             if (root.luceTileSlot === -1 || index < root.luceTileSlot) {
                 root.luceTileSlot = index;
             }
-        }
-        Component.onCompleted: claimLuceSlotIfFree()
-        Timer {
-            id: luceSlotClaimTimer
-            interval: 120
-            repeat: false
-            running: root.enableLuceTile && !(model.visible === true)
-            onTriggered: itemContent.claimLuceSlotIfFree()
         }
         Item {
             id: luceHomeTile
             anchors.fill: parent
             visible: itemContent.isLuceTile
             z: 21
+            Component.onCompleted: itemContent.claimLuceSlotIfFree()
+            Timer {
+                id: luceSlotClaimTimer
+                interval: 150
+                repeat: false
+                running: root.enableLuceTile && !(model.visible === true)
+                onTriggered: itemContent.claimLuceSlotIfFree()
+            }
             Q_ThemeImage {
                 anchors.centerIn: parent
                 themeSource: defineModel.home_bg_icon_n

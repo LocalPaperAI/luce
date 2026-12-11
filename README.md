@@ -34,18 +34,18 @@
 
 ## Touchscreen App
 
-`luce` ships with a native **Hyundai Gen5W `eco3.0` 1920×720 QtQuick app** (`LuceApp.qml`) that registers its own glowing **`luce`** icon directly on the car's Home Screen (auto-adapting live to Day `#GUI_DAY` and Night `#GUI_NIGHT` themes, persistent Italiano / English language switch, genuine `HKMC_FONT` and OEM beep feedback — works standalone or side-by-side with `ioniqApp`).
+`luce` ships with a native **Hyundai Gen5W `eco3.0` 1920×720 QtQuick app** (`LuceApp.qml`) modeled directly on Hyundai's stock **Vehicle settings → Light → Ambient light** 3-column USM interface (`640 | 640 | 640`, matte obsidian Night / `#F2F3F5` Day themes, signature cyan bottom-glow rail, native radio/swatch and checkbox delegates, persistent Italiano / English language switch, genuine `HKMC_FONT` and OEM beep feedback, and a live dual-zone glowing IONIQ 6 cabin preview — works standalone or side-by-side with `ioniqApp`).
 
 <div align="center">
-  <img src="docs/screenshots/luce_carousel.gif" alt="luce interactive touchscreen app carousel (Home Tile → Modes → Alerts & Effects → BCM Safety → Telemetry & Test → Settings)" width="96%" />
+  <img src="docs/screenshots/luce_carousel.gif" alt="luce interactive touchscreen app carousel (Home Tile → Sync mode → Alerts & effects → BCM protection → Live telemetry → Settings)" width="96%" />
   <br />
   <sub>
     <b>Full-resolution screenshots (English):</b>
     <a href="docs/screenshots/home_tile.png">Home Screen Tile</a> ·
-    <a href="docs/screenshots/en_01_modes.png">Modes</a> ·
-    <a href="docs/screenshots/en_02_alerts.png">Alerts &amp; Effects</a> ·
-    <a href="docs/screenshots/en_03_safety.png">BCM Safety</a> ·
-    <a href="docs/screenshots/en_04_telemetry.png">Telemetry &amp; Test</a> ·
+    <a href="docs/screenshots/en_01_modes.png">Sync mode</a> ·
+    <a href="docs/screenshots/en_02_alerts.png">Alerts &amp; effects</a> ·
+    <a href="docs/screenshots/en_03_safety.png">BCM protection</a> ·
+    <a href="docs/screenshots/en_04_telemetry.png">Live telemetry</a> ·
     <a href="docs/screenshots/en_05_settings.png">Settings (EN/IT)</a>
   </sub>
 </div>
@@ -54,14 +54,14 @@
 <summary><strong>Expand all 6 individual English screenshots (1920×720)</strong></summary>
 <p align="center">
   <img src="docs/screenshots/home_tile.png" alt="luce Home Screen icon on IONIQ 6 Gen5W_L" width="49%" />
-  <img src="docs/screenshots/en_01_modes.png" alt="luce Modes & Live Dual-Zone LED preview" width="49%" />
+  <img src="docs/screenshots/en_01_modes.png" alt="luce Sync mode with native OEM radio + swatches & live cabin preview" width="49%" />
 </p>
 <p align="center">
-  <img src="docs/screenshots/en_02_alerts.png" alt="luce Alerts & Effects toggles" width="49%" />
-  <img src="docs/screenshots/en_03_safety.png" alt="luce BCM EEPROM Safety & TX budget" width="49%" />
+  <img src="docs/screenshots/en_02_alerts.png" alt="luce Alerts & effects native OEM checkboxes" width="49%" />
+  <img src="docs/screenshots/en_03_safety.png" alt="luce BCM protection & TX budget" width="49%" />
 </p>
 <p align="center">
-  <img src="docs/screenshots/en_04_telemetry.png" alt="luce Live CAN/DSP Telemetry & Bench Test" width="49%" />
+  <img src="docs/screenshots/en_04_telemetry.png" alt="luce Live telemetry & parked demo triggers" width="49%" />
   <img src="docs/screenshots/en_05_settings.png" alt="luce Persistent Italiano / English Settings" width="49%" />
 </p>
 </details>
@@ -290,7 +290,10 @@ luce/
 ├── qml/
 │   └── luce_bridge.snippet.qml # AppSetup QML modelUsm bridge (tmpfs bind-mounted)
 ├── ui/
-│   ├── LuceApp.qml            # Native 1920x720 Hyundai eco3.0 touchscreen app (Day/Night, IT/EN)
+│   ├── LuceApp.qml            # Native 1920x720 Hyundai USM Light-style touchscreen app (Day/Night, IT/EN)
+│   ├── cabin_bg.png           # Monochrome studio 3/4 IONIQ 6 interior backdrop (640x360)
+│   ├── cabin_mask_upper.png   # Upper ambient light-map (dash + top-down fluted door wash, live 64-color)
+│   ├── cabin_mask_lower.png   # Lower ambient light-map (bottom-up fluted doors + pockets + bridge console)
 │   ├── icon_luce.png          # Crisp 99x99 transparent RGBA Home Screen tile icon
 │   └── gen_luce_icon.py       # Zero-dependency stdlib icon generator
 ├── deploy/

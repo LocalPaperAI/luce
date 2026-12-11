@@ -95,17 +95,22 @@ cp "$USB_DIR/luce/luce-start.sh"               "$DST/luce-start.sh"
 cp "$USB_DIR/luce/luce-stop.sh"                "$DST/luce-stop.sh"
 cp "$USB_DIR/luce/ui/LuceApp.qml"              "$DST/ui/LuceApp.qml"
 cp "$USB_DIR/luce/ui/icon_luce.png"            "$DST/ui/icon_luce.png"
+cp "$USB_DIR/luce/ui/cabin_bg.png"             "$DST/ui/cabin_bg.png"
+cp "$USB_DIR/luce/ui/cabin_mask_upper.png"     "$DST/ui/cabin_mask_upper.png"
+cp "$USB_DIR/luce/ui/cabin_mask_lower.png"     "$DST/ui/cabin_mask_lower.png"
 
 chmod 0755 "$DST/luced" "$DST/libasound_module_pcm_tap.so" \
            "$DST/patch_home_qml.sh" "$DST/luce-start.sh" "$DST/luce-stop.sh"
-chmod 0644 "$DST/luce_bridge.snippet.qml" "$DST/ui/LuceApp.qml" "$DST/ui/icon_luce.png"
+chmod 0644 "$DST/luce_bridge.snippet.qml" "$DST/ui/LuceApp.qml" "$DST/ui/icon_luce.png" \
+           "$DST/ui/cabin_bg.png" "$DST/ui/cabin_mask_upper.png" "$DST/ui/cabin_mask_lower.png"
 
 if command -v chsmack >/dev/null 2>&1; then
     chsmack -a "_" "$DST" "$DST/ui" \
                    "$DST/luced" "$DST/libasound_module_pcm_tap.so" \
                    "$DST/luce_bridge.snippet.qml" "$DST/patch_home_qml.sh" \
                    "$DST/luce-start.sh" "$DST/luce-stop.sh" \
-                   "$DST/ui/LuceApp.qml" "$DST/ui/icon_luce.png" 2>/dev/null || true
+                   "$DST/ui/LuceApp.qml" "$DST/ui/icon_luce.png" \
+                   "$DST/ui/cabin_bg.png" "$DST/ui/cabin_mask_upper.png" "$DST/ui/cabin_mask_lower.png" 2>/dev/null || true
 fi
 
 if [ "$ENABLE_SYSTEMD" -eq 1 ]; then
