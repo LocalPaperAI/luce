@@ -34,22 +34,35 @@
 
 ## Touchscreen App
 
-`luce` ships with a native **Hyundai Gen5W `eco3.0` 1920×720 QtQuick app** (`LuceApp.qml`) that registers its own glowing **`luce`** icon directly on the car's Home Screen (auto-adapting live to Day `#GUI_DAY` and Night `#GUI_NIGHT` themes, bilingual IT/EN, with genuine `HKMC_FONT` and OEM beep feedback — works standalone or side-by-side with `ioniqApp`).
+`luce` ships with a native **Hyundai Gen5W `eco3.0` 1920×720 QtQuick app** (`LuceApp.qml`) that registers its own glowing **`luce`** icon directly on the car's Home Screen (auto-adapting live to Day `#GUI_DAY` and Night `#GUI_NIGHT` themes, persistent Italiano / English language switch, genuine `HKMC_FONT` and OEM beep feedback — works standalone or side-by-side with `ioniqApp`).
 
-<p align="center">
-  <img src="docs/screenshots/home_tile.png" alt="luce Home Screen icon on IONIQ 6 Gen5W_L" width="49%" />
-  <img src="docs/screenshots/tab_modes.png" alt="luce Modes & Live Dual-Zone LED preview" width="49%" />
-</p>
-<p align="center">
-  <img src="docs/screenshots/tab_alerts.png" alt="luce Alerts & Effects toggles" width="49%" />
-  <img src="docs/screenshots/tab_safety.png" alt="luce BCM EEPROM Safety & TX budget" width="49%" />
-</p>
+<div align="center">
+  <img src="docs/screenshots/luce_carousel.gif" alt="luce interactive touchscreen app carousel (Home Tile → Modes → Alerts & Effects → BCM Safety → Telemetry & Test → Settings)" width="96%" />
+  <br />
+  <sub>
+    <b>Full-resolution screenshots (English):</b>
+    <a href="docs/screenshots/home_tile.png">Home Screen Tile</a> ·
+    <a href="docs/screenshots/en_01_modes.png">Modes</a> ·
+    <a href="docs/screenshots/en_02_alerts.png">Alerts &amp; Effects</a> ·
+    <a href="docs/screenshots/en_03_safety.png">BCM Safety</a> ·
+    <a href="docs/screenshots/en_04_telemetry.png">Telemetry &amp; Test</a> ·
+    <a href="docs/screenshots/en_05_settings.png">Settings (EN/IT)</a>
+  </sub>
+</div>
 
 <details>
-<summary><strong>View Live Telemetry & Persistent Language Settings screenshots</strong></summary>
+<summary><strong>Expand all 6 individual English screenshots (1920×720)</strong></summary>
 <p align="center">
-  <img src="docs/screenshots/tab_telemetry.png" alt="luce Live CAN/DSP Telemetry & Bench Test" width="49%" />
-  <img src="docs/screenshots/tab_settings.png" alt="luce Persistent Italiano / English Settings" width="49%" />
+  <img src="docs/screenshots/home_tile.png" alt="luce Home Screen icon on IONIQ 6 Gen5W_L" width="49%" />
+  <img src="docs/screenshots/en_01_modes.png" alt="luce Modes & Live Dual-Zone LED preview" width="49%" />
+</p>
+<p align="center">
+  <img src="docs/screenshots/en_02_alerts.png" alt="luce Alerts & Effects toggles" width="49%" />
+  <img src="docs/screenshots/en_03_safety.png" alt="luce BCM EEPROM Safety & TX budget" width="49%" />
+</p>
+<p align="center">
+  <img src="docs/screenshots/en_04_telemetry.png" alt="luce Live CAN/DSP Telemetry & Bench Test" width="49%" />
+  <img src="docs/screenshots/en_05_settings.png" alt="luce Persistent Italiano / English Settings" width="49%" />
 </p>
 </details>
 
@@ -163,49 +176,72 @@ Reverse-engineering of Gen5W_L's 3DHigh CAN stack (`AppSetup`) established two k
 
 ## Quick Start
 
-### 1. Build from Source (macOS / Linux)
+### 1. One-Time Build Prep (macOS / Linux)
 
-> Requires `zig` (tested with `0.17.1`) and your own unit's target shared-library stubs (`libasound.so.2.0.0`, `libdbus-1.so.3.8.13`) in `$GEN5W_SYSROOT/lib` (default `/tmp/gen5w-sysroot/lib`).
+> Requires `zig` (`0.17+`) and your own unit's two target library stubs (`libasound.so.2.0.0`, `libdbus-1.so.3.8.13`) in `/tmp/gen5w-sysroot/lib`.
 > Proprietary unit files are **never** included in this repository.
 
 ```sh
-# 1. Stage target library stubs from your own unit
+# Pull your unit's ALSA + D-Bus stubs once over SSH
 mkdir -p /tmp/gen5w-sysroot/lib
 scp -P 2222 <user>@<unit>:/usr/lib/libasound.so.2.0.0 /tmp/gen5w-sysroot/lib/libasound.so.2
 scp -P 2222 <user>@<unit>:/usr/lib/libdbus-1.so.3.8.13 /tmp/gen5w-sysroot/lib/libdbus-1.so.3
-
-# 2. Cross-compile & verify ABI (x86_64, GLIBC <= 2.25, 0 AVX/AVX2)
-./scripts/build.sh
 ```
 
 ### 2. Installation & Usage
 
-Copy `dist/`, `qml/`, `ui/`, `scripts/`, and `systemd/` to the unit (or VM) over SSH:
+Choose whichever method fits your setup — both run fail-closed preflight & `SHA256SUMS` verification, preserve your existing `/rw_data/luce/settings.conf`, and take effect live with **no reboot required**:
+
+#### Option A — 1-Command SSH Install *(~3 seconds, live reload)*
 
 ```sh
-# Zero-rootfs-edit install into /rw_data/luce (manual start)
-sh scripts/install.sh
+# Build, verify SHA256SUMS, install into /rw_data/luce, enable boot service & reload UI:
+./deploy/install_ssh.sh <user>@<unit-ip>
 
-# Or also install & enable systemd unit (starts after ioniqapp, before AppManager)
-sh scripts/install.sh --enable-systemd
+# Optional: zero rootfs writes at all (no systemd unit, manual start only):
+./deploy/install_ssh.sh --no-systemd <user>@<unit-ip>
+
+# 1-command full rollback to stock:
+./deploy/install_ssh.sh --uninstall <user>@<unit-ip>
 ```
 
-Start, stop, or roll back anytime:
+*(Uses port `2222` by default; override with `--port <N>` or `SSH_PORT=<N>`.)*
+
+#### Option B — Offline USB Stick Install *(parked car, zero SSH required)*
+
+Coexists cleanly on the **same FAT32/exFAT USB stick** as [`addioCable-HyundaiCarplay`](https://github.com/LocalPaperAI/addioCable-HyundaiCarplay) and `ioniqApp` (automatically preserves and chains any existing `payload.sh`).
 
 ```sh
-# Start manually (defaults: mode=dual, profile=safe, bright_sync=0, port=8790)
-LUCE_MODE=dual LUCE_PROFILE=safe /rw_data/luce/luce-start.sh
+# 1. Arm a FAT32/exFAT USB stick on your Mac/PC
+./deploy/make_usb.sh /Volumes/<STICK>
+```
 
-# If starting on an already-booted unit without rebooting, restart AppSetup & AppHomeScreen once
-# so they load the bind-mounted QML (AppLauncher respawns both automatically):
-kill -TERM $(pidof AppSetup) $(pidof AppHomeScreen)
+2. With the car parked (ACC/IGN on and head unit booted), plug in the USB stick.
+3. Wait ~10 seconds (`payload.sh` runs fail-closed preflight + `SHA256SUMS`, installs `/rw_data/luce`, writes `LUCE-INSTALL.log`, and reloads the Home Screen).
+4. Unplug the stick and tap the glowing **`luce`** icon on the last Home Screen page.
 
-# Clean stop (restores original user color and unmounts all 4 bind-mounts)
+#### Rollback
+
+| Method | Command |
+|---|---|
+| **SSH rollback** | `./deploy/install_ssh.sh --uninstall <user>@<unit-ip>` |
+| **USB rollback** | `./deploy/make_usb.sh --uninstall /Volumes/<STICK>` → insert in parked car, wait ~10 s |
+| **On-unit stop / restore** | `/rw_data/luce/luce-stop.sh` *(restores original colors & unmounts all 4 bind-mounts)* |
+
+<details>
+<summary><strong>Manual build & on-unit commands</strong></summary>
+
+```sh
+# Build binaries + ABI/AVX verification gate + SHA256SUMS bundle
+./scripts/make-release.sh
+
+# On-unit manual start/stop/uninstall
+/rw_data/luce/luce-start.sh
 /rw_data/luce/luce-stop.sh
-
-# Full uninstall / rollback to stock
 sh scripts/rollback.sh
 ```
+
+</details>
 
 ---
 
@@ -257,16 +293,21 @@ luce/
 │   ├── LuceApp.qml            # Native 1920x720 Hyundai eco3.0 touchscreen app (Day/Night, IT/EN)
 │   ├── icon_luce.png          # Crisp 99x99 transparent RGBA Home Screen tile icon
 │   └── gen_luce_icon.py       # Zero-dependency stdlib icon generator
+├── deploy/
+│   ├── install_ssh.sh         # 1-command SSH install, live update (~3s), or uninstall
+│   ├── make_usb.sh            # Offline USB stick arming (coexists with addioCable / ioniqApp)
+│   └── payload.sh             # Fail-closed on-unit USB installer + SHA256SUMS verifier
 ├── scripts/
 │   ├── build.sh               # Cross-compile + GLIBC/AVX verification gate
+│   ├── make-release.sh        # Assemble checksummed build/release/luce/ bundle
 │   ├── patch_home_qml.sh      # Pure POSIX sh HomeScreen QML patcher (coexists with ioniqApp)
-│   ├── install.sh             # Zero-rootfs install into /rw_data/luce
+│   ├── install.sh             # Direct on-unit install into /rw_data/luce
 │   ├── rollback.sh            # Complete uninstall to stock
 │   ├── luce-start.sh          # Runtime tmpfs bind-mounts + daemon launch
 │   └── luce-stop.sh           # Color restore + clean stop & unmount
 ├── systemd/
 │   └── luce.service           # Optional boot unit (After=ioniqapp.service, Before=AppManager.service)
-├── docs/screenshots/          # Live 1920x720 Gen5W_L VM screenshots
+├── docs/screenshots/          # Animated English carousel GIF + 6 live 1920x720 VM screenshots
 ├── LICENSE                    # GPL-3.0-or-later
 └── README.md
 ```
