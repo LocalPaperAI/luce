@@ -1,0 +1,21 @@
+[Unit]
+Description=luce — Hyundai IONIQ 6 Gen5W_L Reactive Ambient Lighting
+DefaultDependencies=no
+After=local-fs.target dbus.service
+Before=AppManager.service multi-user.target
+
+[Service]
+Type=forking
+PIDFile=/run/luce/luced.pid
+Environment=LUCE_BASE=/rw_data/luce
+Environment=LUCE_MODE=dual
+Environment=LUCE_PROFILE=safe
+Environment=LUCE_BRIGHT_SYNC=0
+Environment=LUCE_PORT=8790
+ExecStart=/rw_data/luce/luce-start.sh
+ExecStop=/rw_data/luce/luce-stop.sh
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

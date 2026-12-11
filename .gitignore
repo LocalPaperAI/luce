@@ -1,0 +1,6 @@
+dist/
+*.o
+*.so
+*.log
+.DS_Store
+/tmp/
