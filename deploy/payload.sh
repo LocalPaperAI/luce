@@ -2,8 +2,23 @@
 # LUCE_USB_PAYLOAD — Fail-closed offline USB installer / uninstaller for luce on Gen5W_L.
 # Chains any preserved payload.prev.sh (e.g. addioCable / ioniqApp) automatically.
 set -u
+PATH=/usr/sbin:/sbin:/usr/bin:/bin:$PATH
+export PATH
 
-USB_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+# Resolve USB mount path (SINON passes usb_root as $1 and may run a temp copy of payload.sh)
+USB_DIR="${1:-}"
+if [ -z "$USB_DIR" ] || [ ! -d "$USB_DIR" ]; then
+    case "$0" in */*) USB_DIR="${0%/*}" ;; *) USB_DIR="." ;; esac
+fi
+if [ ! -d "$USB_DIR/luce" ] && [ ! -f "$USB_DIR/payload.sh" ]; then
+    for d in /media/usb/*/* /media/usb/* /mnt/*; do
+        if [ -d "$d/luce" ] || [ -f "$d/payload.sh" ]; then
+            USB_DIR="$d"
+            break
+        fi
+    done
+fi
+
 LOG="$USB_DIR/LUCE-INSTALL.log"
 DST="/rw_data/luce"
 
@@ -11,10 +26,22 @@ log() {
     printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo 'luce')" "$*" >> "$LOG"
 }
 
+reload_ui() {
+    for app in AppSetup AppHomeScreen; do
+        if command -v pkill >/dev/null 2>&1; then
+            pkill -TERM -x "$app" 2>/dev/null || true
+        elif command -v pidof >/dev/null 2>&1; then
+            kill -TERM $(pidof "$app" 2>/dev/null) 2>/dev/null || true
+        else
+            killall -TERM "$app" 2>/dev/null || true
+        fi
+    done
+}
+
 run_prev_payload() {
     if [ -f "$USB_DIR/payload.prev.sh" ]; then
-        log "Chaining preserved payload.prev.sh..."
-        /bin/sh "$USB_DIR/payload.prev.sh" >> "$LOG" 2>&1 || true
+        log "Chaining preserved payload.prev.sh ($USB_DIR)..."
+        /bin/sh "$USB_DIR/payload.prev.sh" "$USB_DIR" >> "$LOG" 2>&1 || true
     fi
 }
 
@@ -32,11 +59,10 @@ if [ -f "$USB_DIR/uninstall-luce" ]; then
         mount -o remount,ro / 2>/dev/null || true
     fi
     rm -rf "$DST"
-    kill -TERM $(pidof AppSetup) $(pidof AppHomeScreen) 2>/dev/null || true
+    reload_ui
     mv "$USB_DIR/uninstall-luce" "$USB_DIR/uninstall-luce.done" 2>/dev/null || true
     sync
     log "Uninstall complete."
-    run_prev_payload
     exit 0
 fi
 
@@ -76,7 +102,15 @@ if [ ! -f "$USB_DIR/luce/SHA256SUMS" ]; then
 fi
 
 # Verify checksums before touching anything on the head unit
-if ! (cd "$USB_DIR/luce" && sha256sum -c SHA256SUMS >> "$LOG" 2>&1); then
+SHA_CMD="sha256sum"
+if ! command -v sha256sum >/dev/null 2>&1; then
+    if [ -f "$USB_DIR/sinon-busybox" ]; then
+        cp "$USB_DIR/sinon-busybox" /tmp/.lucebb 2>/dev/null && chmod 755 /tmp/.lucebb && SHA_CMD="/tmp/.lucebb sha256sum"
+    elif [ -x /bin/busybox ]; then
+        SHA_CMD="/bin/busybox sha256sum"
+    fi
+fi
+if ! (cd "$USB_DIR/luce" && $SHA_CMD -c SHA256SUMS >> "$LOG" 2>&1); then
     log "FAIL: SHA256SUMS verification failed — aborting with zero changes"
     exit 1
 fi
@@ -124,9 +158,8 @@ if [ "$ENABLE_SYSTEMD" -eq 1 ]; then
 fi
 
 "$DST/luce-start.sh" >> "$LOG" 2>&1 || true
-kill -TERM $(pidof AppSetup) $(pidof AppHomeScreen) 2>/dev/null || true
+reload_ui
 mv "$MARKER" "${MARKER}.done" 2>/dev/null || true
 sync
-log "Install succeeded!"
-run_prev_payload
+log "Install succeeded! (usb=$USB_DIR)"
 exit 0
