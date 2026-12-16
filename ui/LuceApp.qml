@@ -59,12 +59,12 @@ Rectangle {
 
     // Live daemon telemetry
     property string curMode: "dual"
-    property string curProfile: "safe"
+    property string curProfile: "balanced"
     property bool eepromSafe: true
-    property int minIntervalMs: 2000
+    property int minIntervalMs: 950
     property bool brightSync: false
     property bool autoCharge: true
-    property bool regenOverlay: true
+    property bool regenOverlay: false
     property bool alertTurn: true
     property bool alertBsm: true
     property bool alertDoor: true
@@ -98,6 +98,7 @@ Rectangle {
     property int curBright: 7
     property bool bridgeConnected: false
     property bool driveLink: false
+    property bool oemSpeedLink: false
 
     property int txUpper: 0
     property int txLower: 0
@@ -133,9 +134,9 @@ Rectangle {
     }
 
     function rightCaption() {
-        if (driveLink) {
-            return tr("Disattiva 'Collega a modalità di guida' nelle impostazioni OEM per evitare sovrascritture.",
-                      "Turn off OEM 'Link to drive mode' so the BCM does not override custom colours.");
+        if (driveLink || oemSpeedLink) {
+            return tr("Conflitto OEM attivo ('Collega a guida' o 'Sync velocità'). Premi sotto per disattivarli.",
+                      "OEM conflict active ('Link to drive mode' or 'Sync with speed'). Tap below to disable.");
         }
         if (currentTab === 0) {
             if (curMode === "dual")   return tr("Fascia superiore legata alla velocità, inferiore sincronizzata alla musica.", "Upper ambient strip tracks speed; lower strip pulses to playing music.");
@@ -206,6 +207,7 @@ Rectangle {
         if (d.brightness !== undefined && d.brightness !== curBright) { curBright = d.brightness; colorsChanged = true; }
         if (d.bridge_connected !== undefined) bridgeConnected = !!d.bridge_connected;
         if (d.drive_link !== undefined) driveLink = !!d.drive_link;
+        if (d.oem_speed_link !== undefined) oemSpeedLink = !!d.oem_speed_link;
 
         if (d.tx_count_upper !== undefined) txUpper = d.tx_count_upper;
         if (d.tx_count_lower !== undefined) txLower = d.tx_count_lower;
@@ -703,9 +705,9 @@ Rectangle {
 
             Repeater {
                 model: [
-                    { id: "safe",     title: tr("Sicuro (2,0 s)", "Safe (2.0 s)"),          sub: tr("≤ 0,5 Hz · max 1.800 TX/ora · Uso quotidiano", "≤ 0.5 Hz · max 1,800 TX/hr · Recommended daily") },
-                    { id: "balanced", title: tr("Bilanciato (1,0 s)", "Balanced (1.0 s)"),  sub: tr("≤ 1,0 Hz · max 3.600 TX/ora · Transizioni morbide", "≤ 1.0 Hz · max 3,600 TX/hr · Smooth transitions") },
-                    { id: "pulse",    title: tr("Pulse (0,4 s · demo)", "Pulse (0.4 s · demo)"), sub: tr("≤ 2,5 Hz · max 7.200 TX/ora · Solo demo brevi", "≤ 2.5 Hz · max 7,200 TX/hr · Short demos only") }
+                    { id: "balanced", title: tr("Bilanciato (0,95 s)", "Balanced (0.95 s)"), sub: tr("Beat-locked · max 3.600 TX/ora · Consigliato", "Beat-locked · max 3,600 TX/hr · Recommended daily") },
+                    { id: "safe",     title: tr("Sicuro (2,0 s)", "Safe (2.0 s)"),           sub: tr("≤ 0,5 Hz · max 1.800 TX/ora · Ultra conservativo", "≤ 0.5 Hz · max 1,800 TX/hr · Ultra-conservative") },
+                    { id: "pulse",    title: tr("Pulse (0,45 s · demo)", "Pulse (0.45 s · demo)"), sub: tr("≤ 2,2 Hz · max 7.200 TX/ora · Solo demo brevi", "≤ 2.2 Hz · max 7,200 TX/hr · Short demos only") }
                 ]
                 delegate: Item {
                     width: 640; height: 118
@@ -974,7 +976,7 @@ Rectangle {
                 Column {
                     x: 36; anchors.verticalCenter: parent.verticalCenter; spacing: 6
                     Text { text: tr("Informazioni app", "App information"); color: cText; font.family: "HKMC_FONT_R"; font.pixelSize: 30 }
-                    Text { text: "luce v0.2  ·  Hyundai IONIQ 6 Gen5W_L  ·  GPL-3.0"; color: cTextSub; font.family: "HKMC_FONT_R"; font.pixelSize: 22 }
+                    Text { text: "luce v0.3  ·  Hyundai IONIQ 6 Gen5W_L  ·  GPL-3.0"; color: cTextSub; font.family: "HKMC_FONT_R"; font.pixelSize: 22 }
                 }
                 Rectangle { anchors.bottom: parent.bottom; anchors.left: parent.left; anchors.right: parent.right; anchors.leftMargin: 24; anchors.rightMargin: 24; height: 1; color: cDivider }
             }
@@ -997,20 +999,48 @@ Rectangle {
 
         // Centered description text at top (identical to Hyundai Light pane)
         Text {
-            x: 36; y: 30; width: 568
+            id: rightDescTxt
+            x: 36; y: (driveLink || oemSpeedLink) ? 18 : 30; width: 568
             horizontalAlignment: Text.AlignHCenter
             text: rightCaption()
-            color: driveLink ? cWarn : cTextCaption
+            color: (driveLink || oemSpeedLink) ? cWarn : cTextCaption
             font.family: "HKMC_FONT_R"
-            font.pixelSize: 26
-            lineHeight: 1.18
+            font.pixelSize: (driveLink || oemSpeedLink) ? 23 : 26
+            lineHeight: 1.15
             wrapMode: Text.WordWrap
+        }
+
+        // One-tap OEM conflict resolver button when Link-to-drive-mode or OEM Speed-sync is ON
+        Rectangle {
+            visible: driveLink || oemSpeedLink
+            anchors.horizontalCenter: parent.horizontalCenter
+            y: 80
+            width: 310; height: 42; radius: 10
+            color: fixOemMa.pressed ? cPressed : cBtnBg
+            border.color: cWarn
+            border.width: 1
+            z: 5
+            Text {
+                anchors.centerIn: parent
+                text: tr("Disattiva conflitti OEM", "Disable OEM conflicts")
+                color: cWarn
+                font.family: "HKMC_FONT_R"
+                font.pixelSize: 22
+            }
+            MouseArea {
+                id: fixOemMa
+                anchors.fill: parent
+                onClicked: {
+                    playBeep();
+                    sendCmd("/mode?fix_oem=1", tr("Conflitti OEM disattivati", "OEM conflicts disabled"));
+                }
+            }
         }
 
         // Monochrome studio IONIQ 6 interior render + live dual-zone optical light-maps (640x360)
         Item {
             id: cabinStage
-            x: 0; y: 112; width: 640; height: 360
+            x: 0; y: (driveLink || oemSpeedLink) ? 130 : 112; width: 640; height: (driveLink || oemSpeedLink) ? 342 : 360
 
             // Subtle matte dark showcase frame only in Day mode (blends invisibly in Night mode)
             Rectangle {

@@ -33,10 +33,11 @@ else
         else if (typeof pageModel.length === "number") cnt = pageModel.length;
         var skipA = (typeof ioniqControlSlot === "number") ? ioniqControlSlot : -1;
         var skipB = (typeof ioniqTermSlot === "number") ? ioniqTermSlot : -1;
+        var skipC = (typeof heyIoniqTileSlot === "number") ? heyIoniqTileSlot : -1;
         for (var i = 0; i < cnt; i++) {
             var it = (typeof pageModel.get === "function") ? pageModel.get(i) : pageModel[i];
             var vis = (it && it.visible === true);
-            if (!vis && i !== skipA && i !== skipB) {
+            if (!vis && i !== skipA && i !== skipB && i !== skipC) {
                 luceTileSlot = i;
                 break;
             }
@@ -58,10 +59,11 @@ EOF
             if (!root.enableLuceTile || (model.visible === true)) return;
             var sA = (typeof root.ioniqControlSlot === "number") ? root.ioniqControlSlot : -1;
             var sB = (typeof root.ioniqTermSlot === "number") ? root.ioniqTermSlot : -1;
-            if (root.luceTileSlot === sA || root.luceTileSlot === sB) {
+            var sC = (typeof root.heyIoniqTileSlot === "number") ? root.heyIoniqTileSlot : -1;
+            if (root.luceTileSlot === sA || root.luceTileSlot === sB || root.luceTileSlot === sC) {
                 root.luceTileSlot = -1;
             }
-            if (index === sA || index === sB) return;
+            if (index === sA || index === sB || index === sC) return;
             if (root.luceTileSlot === -1 || index < root.luceTileSlot) {
                 root.luceTileSlot = index;
             }

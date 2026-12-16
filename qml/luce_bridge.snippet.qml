@@ -4,83 +4,251 @@
         visible: false
 
         property int lastSeq: -1
+        property int lastFixOemSeq: 0
+        property string lastAppliedZone: ""
+        property int sentSingle: -1
+        property int sentUpper: -1
+        property int sentLower: -1
+        property int sentBright: -1
+        property string ackProp: ""
+        property int ackVal: -1
+        property double ackDeadlineMs: 0
+        property bool initialReported: false
         property bool inFlight: false
         property int staleTicks: 0
         property int reportTick: 0
+        property double lastWriteMs: 0
+        property double timerHoldSinceMs: 0
+        property var opQueue: []
 
-        property bool pendingRestore: false
-        property int pendingSingle: -1
-        property int pendingUpper: -1
-        property int pendingLower: -1
-        property int pendingBright: -1
+        function isCustomMoodIndex(mc) {
+            if (mc < 0) return true
+            if (typeof AppSetting_Enum !== "undefined") {
+                if (mc === AppSetting_Enum.IDXU_COLOR_CUSTOM_RADIO_BTN ||
+                    mc === AppSetting_Enum.IDXU_COLOR_CUSTOM_COLOR ||
+                    mc === AppSetting_Enum.IDXU_COLOR_CUSTOM_RADIO_BTN_DUAL ||
+                    mc === AppSetting_Enum.IDXU_COLOR_CUSTOM_COLOR_DUAL ||
+                    mc === AppSetting_Enum.IDXU_COLOR_HMC_CUSTOM_RADIO_BTN ||
+                    mc === AppSetting_Enum.IDXU_COLOR_HMC_CUSTOM_COLOR ||
+                    mc === AppSetting_Enum.HMC_IDXU_COLOR_CUSTOM_RADIO_BTN_DUAL ||
+                    mc === AppSetting_Enum.HMC_IDXU_COLOR_CUSTOM_COLOR_DUAL) {
+                    return true
+                }
+                return false
+            }
+            return (mc === 7 || mc === 8 || mc === 9 || mc === 20)
+        }
 
-        function reportState() {
+        function isSingleCustomMoodIndex(mc) {
+            if (typeof AppSetting_Enum !== "undefined") {
+                return (mc === AppSetting_Enum.IDXU_COLOR_CUSTOM_RADIO_BTN ||
+                        mc === AppSetting_Enum.IDXU_COLOR_CUSTOM_COLOR ||
+                        mc === AppSetting_Enum.IDXU_COLOR_HMC_CUSTOM_RADIO_BTN ||
+                        mc === AppSetting_Enum.IDXU_COLOR_HMC_CUSTOM_COLOR)
+            }
+            return (mc === 7 || mc === 8)
+        }
+
+        function isSetupUiOpen() {
+            try {
+                if (typeof AppSettingModel !== "undefined" && AppSettingModel !== null) {
+                    return (AppSettingModel.isSetupShowed && !AppSettingModel.hideWindow) ? 1 : 0
+                }
+            } catch (e) {}
+            return 0
+        }
+
+        function detectWheelMode(tbl) {
+            /* Match AppSetup's exact CAN TX assembly (mmusSetUSMCANMicomRecv3DHigh @ 0x548386):
+             *   - If currentBuyer != E_BUYER_KMC (!AppSettingModel.isKMC, i.e. Hyundai IONIQ 6),
+             *     CAN TX unconditionally indexes 0x9f3ca0 / 0x9f42a0 (LUT_NEW_HMC_64 -> mode 1),
+             *     regardless of usmLightAmbientLightColorMode!
+             *   - Only on Kia (AppSettingModel.isKMC === true) does CAN TX switch between
+             *     LUT_NEW_HMC_64 (1) and LUT_LEGACY_64 (0). */
+            try {
+                if (typeof AppSettingModel !== "undefined" && AppSettingModel !== null) {
+                    if (!AppSettingModel.isKMC) return 1
+                }
+            } catch (e0) {}
+            try {
+                if (tbl && tbl.length >= 64 && tbl[0] && tbl[0].length >= 3) {
+                    return (tbl[0][1] > 150) ? 1 : 0
+                }
+            } catch (e1) {}
+            return -1
+        }
+
+        function reportState(onDone) {
             if (typeof modelUsm === "undefined" || modelUsm === null) return
             try {
                 var u = modelUsm.usmLightsCustomColorUpper
                 var l = modelUsm.usmLightsCustomColorBottom
                 var s = modelUsm.usmLightsCustomColor
+                var mc = modelUsm.usmLightIndoorMoodColor
                 var b = modelUsm.usmLightIndoorMoodBrightness
                 var dl = modelUsm.usmLightsLinkDriveMode ? 1 : 0
-                var cm = modelUsm.usmLightAmbientLightColorMode
+                var sl = modelUsm.usmLightsSyncLightWithSpeed ? 1 : 0
+                var cm = detectWheelMode(modelUsm.usmLightsSingleCustomColorTable)
+                var dcm = detectWheelMode(modelUsm.usmLightsDualCustomColorTable)
+                var busy = isSetupUiOpen()
+                var url = "http://127.0.0.1:8790/report?upper=" + u +
+                          "&lower=" + l +
+                          "&single=" + s +
+                          "&mood_color=" + mc +
+                          "&bright=" + b +
+                          "&drive_link=" + dl +
+                          "&speed_link=" + sl +
+                          "&busy=" + busy
+                if (cm >= 0) url += "&color_mode=" + cm
+                if (dcm >= 0) url += "&dual_color_mode=" + dcm
+
                 var xhr = new XMLHttpRequest()
-                xhr.open("GET",
-                    "http://127.0.0.1:8790/report?upper=" + u +
-                    "&lower=" + l +
-                    "&single=" + s +
-                    "&bright=" + b +
-                    "&drive_link=" + dl +
-                    "&color_mode=" + cm +
-                    "&busy=0",
-                    true)
+                xhr.onreadystatechange = function() {
+                    if (xhr.readyState === 4) {
+                        initialReported = true
+                        if (typeof onDone === "function") onDone()
+                    }
+                }
+                xhr.open("GET", url, true)
                 xhr.send()
             } catch (e) {}
         }
 
+        function enqueueColorWrite(propName, targetVal, lastSentVal, mustForce) {
+            if (targetVal < 0 || targetVal > 63) return
+            var cur = modelUsm[propName]
+            /* Skip if already sent or already active on BCM (unless forced by mode/zone/preset switch) */
+            if (!mustForce && (targetVal === lastSentVal || cur === targetVal)) return
+
+            /* AppSetup C++ setters early-return with zero CAN TX if newVal == cachedVal.
+             * When forced and cachedVal already matches targetVal, pre-nudge by 1 neighbor index. */
+            if (mustForce && cur === targetVal) {
+                var nudge = (targetVal >= 63) ? 62 : (targetVal + 1)
+                opQueue.push({ prop: propName, val: nudge, waitAck: true })
+            }
+            opQueue.push({ prop: propName, val: targetVal, waitAck: true })
+        }
+
+        function enqueueCmd(cmd) {
+            if (typeof modelUsm === "undefined" || modelUsm === null) return
+
+            if (cmd.fix_oem_seq && cmd.fix_oem_seq > lastFixOemSeq) {
+                lastFixOemSeq = cmd.fix_oem_seq
+                opQueue = []
+                if (modelUsm.usmLightsLinkDriveMode) {
+                    opQueue.push({ prop: "usmLightsLinkDriveMode", val: false, waitAck: false })
+                }
+                if (modelUsm.usmLightsSyncLightWithSpeed) {
+                    opQueue.push({ prop: "usmLightsSyncLightWithSpeed", val: false, waitAck: false })
+                }
+            }
+
+            if (!cmd.active && !cmd.restore) return
+
+            var kept = []
+            for (var i = 0; i < opQueue.length; i++) {
+                if (opQueue[i].prop === "usmLightsLinkDriveMode" ||
+                    opQueue[i].prop === "usmLightsSyncLightWithSpeed") {
+                    kept.push(opQueue[i])
+                }
+            }
+            opQueue = kept
+
+            if (cmd.restore) {
+                lastAppliedZone = ""
+                sentSingle = -1; sentUpper = -1; sentLower = -1; sentBright = -1
+                var mc = (typeof cmd.mood_color === "number") ? cmd.mood_color : -1
+                if (mc >= 0 && !isCustomMoodIndex(mc)) {
+                    /* Restore exact OEM Preset (e.g. Polar White / Ocean Blue) */
+                    if (modelUsm.usmLightIndoorMoodColor === mc) {
+                        enqueueColorWrite("usmLightsCustomColor", (cmd.single >= 0 && cmd.single < 64) ? cmd.single : 8, -1, true)
+                    }
+                    opQueue.push({ prop: "usmLightIndoorMoodColor", val: mc, waitAck: false })
+                } else if (mc >= 0 && isSingleCustomMoodIndex(mc)) {
+                    var rs = (typeof cmd.single === "number" && cmd.single >= 0 && cmd.single < 64) ? cmd.single : cmd.upper
+                    enqueueColorWrite("usmLightsCustomColor", rs, -1, true)
+                } else {
+                    enqueueColorWrite("usmLightsCustomColorUpper", cmd.upper, -1, true)
+                    enqueueColorWrite("usmLightsCustomColorBottom", cmd.lower, -1, true)
+                }
+                if (cmd.brightness >= 1 && cmd.brightness <= 10) {
+                    opQueue.push({ prop: "usmLightIndoorMoodBrightness", val: cmd.brightness, waitAck: false })
+                }
+                return
+            }
+
+            var curMc = modelUsm.usmLightIndoorMoodColor
+            var onPreset = !isCustomMoodIndex(curMc)
+            var zoneSwitch = (lastAppliedZone !== cmd.zone)
+            var mustForce = (!!cmd.force) || zoneSwitch || onPreset
+
+            if (cmd.zone === "single") {
+                enqueueColorWrite("usmLightsCustomColor", cmd.upper, sentSingle, mustForce)
+                sentSingle = cmd.upper
+                lastAppliedZone = "single"
+            } else {
+                enqueueColorWrite("usmLightsCustomColorUpper", cmd.upper, sentUpper, mustForce)
+                enqueueColorWrite("usmLightsCustomColorBottom", cmd.lower, sentLower, mustForce)
+                sentUpper = cmd.upper
+                sentLower = cmd.lower
+                lastAppliedZone = "dual"
+            }
+
+            if (cmd.apply_bright && cmd.brightness >= 1 && cmd.brightness <= 10) {
+                if (mustForce || (cmd.brightness !== sentBright && modelUsm.usmLightIndoorMoodBrightness !== cmd.brightness)) {
+                    opQueue.push({ prop: "usmLightIndoorMoodBrightness", val: cmd.brightness, waitAck: false })
+                    sentBright = cmd.brightness
+                }
+            }
+        }
+
         function applyOnePending() {
             if (typeof modelUsm === "undefined" || modelUsm === null) return
-            /* Pace to at most one modelUsm write per 250ms tick so AppSetup's
-             * internal 120ms CAN idle-reset frame always completes cleanly. */
-            if (pendingSingle >= 0) {
-                var sv = pendingSingle
-                pendingSingle = -1
-                if (pendingRestore || modelUsm.usmLightsCustomColor !== sv) {
-                    modelUsm.usmLightsCustomColor = sv
-                }
-                return
+            if (opQueue.length === 0) return
+            if (isSetupUiOpen() === 1) return
+
+            var now = Date.now()
+            /* AppSetup dual-zone setters send BOTH 0x4AD and 0x05F using cached partner member
+             * (updated only when BCM 0x455/0x3FD feedback arrives on can0, ~250-500ms).
+             * Waiting for modelUsm[ackProp] === ackVal (up to 780ms fallback) ensures Upper
+             * and Lower NEVER clobber each other back to stale colors! */
+            if ((now - lastWriteMs) < 320) return
+
+            if (ackProp.length > 0 && now < ackDeadlineMs) {
+                try {
+                    if (modelUsm[ackProp] !== ackVal) return
+                } catch (e0) {}
             }
-            if (pendingUpper >= 0) {
-                var uv = pendingUpper
-                pendingUpper = -1
-                if (pendingRestore || modelUsm.usmLightsCustomColorUpper !== uv) {
-                    modelUsm.usmLightsCustomColorUpper = uv
+            ackProp = ""
+
+            try {
+                if (typeof modelUsm.isSettingTimerRunning === "function" && modelUsm.isSettingTimerRunning()) {
+                    if (timerHoldSinceMs === 0) timerHoldSinceMs = now
+                    if ((now - timerHoldSinceMs) < 900) return
                 }
-                return
+            } catch (e) {}
+            timerHoldSinceMs = 0
+
+            var op = opQueue.shift()
+            lastWriteMs = now
+            if (op.waitAck) {
+                ackProp = op.prop
+                ackVal = op.val
+                ackDeadlineMs = now + 780
             }
-            if (pendingLower >= 0) {
-                var lv = pendingLower
-                pendingLower = -1
-                if (pendingRestore || modelUsm.usmLightsCustomColorBottom !== lv) {
-                    modelUsm.usmLightsCustomColorBottom = lv
-                }
-                return
+            try {
+                modelUsm[op.prop] = op.val
+            } catch (e2) {}
+
+            if (op.prop === "usmLightsLinkDriveMode" || op.prop === "usmLightsSyncLightWithSpeed") {
+                reportTick = 1
             }
-            if (pendingBright >= 0) {
-                var bv = pendingBright
-                pendingBright = -1
-                if (pendingRestore || modelUsm.usmLightIndoorMoodBrightness !== bv) {
-                    modelUsm.usmLightIndoorMoodBrightness = bv
-                }
-                pendingRestore = false
-                return
-            }
-            pendingRestore = false
         }
 
         function pollDaemon() {
             if (inFlight) {
                 staleTicks++
-                if (staleTicks > 12) {
+                if (staleTicks > 20) {
                     inFlight = false
                     staleTicks = 0
                 }
@@ -96,22 +264,13 @@
                     if (xhr.status !== 200 || !xhr.responseText) return
                     try {
                         var cmd = JSON.parse(xhr.responseText)
-                        if (cmd.seq === lastSeq) return
+                        var hasNewCmd = (cmd.seq !== lastSeq)
+                        var hasNewFix = (cmd.fix_oem_seq && cmd.fix_oem_seq > lastFixOemSeq)
+                        if (!hasNewCmd && !hasNewFix) return
                         lastSeq = cmd.seq
-                        if (!cmd.active && !cmd.restore) return
-                        pendingRestore = !!cmd.restore
-                        if (cmd.zone === "single" && !cmd.restore) {
-                            pendingSingle = cmd.upper
-                            pendingUpper = -1
-                            pendingLower = -1
-                        } else {
-                            pendingSingle = -1
-                            pendingUpper = cmd.upper
-                            pendingLower = cmd.lower
-                        }
-                        if (cmd.apply_bright || cmd.restore) {
-                            pendingBright = cmd.brightness
-                        }
+                        enqueueCmd(cmd)
+                        /* Dispatch first pending op immediately on XHR arrival (~10ms latency!) */
+                        applyOnePending()
                     } catch (e) {}
                 }
                 xhr.open("GET", "http://127.0.0.1:8790/cmd", true)
@@ -123,11 +282,18 @@
 
         Timer {
             id: ambientSyncTimer
-            interval: 250
+            interval: 100
             repeat: true
             running: true
             onTriggered: {
-                if (ambientSyncBridge.reportTick === 0 || (ambientSyncBridge.reportTick % 16) === 0) {
+                if (!ambientSyncBridge.initialReported) {
+                    if ((ambientSyncBridge.reportTick % 5) === 0) {
+                        ambientSyncBridge.reportState(function() { ambientSyncBridge.pollDaemon() })
+                    }
+                    ambientSyncBridge.reportTick++
+                    return
+                }
+                if ((ambientSyncBridge.reportTick % 25) === 0) {
                     ambientSyncBridge.reportState()
                 }
                 ambientSyncBridge.reportTick++

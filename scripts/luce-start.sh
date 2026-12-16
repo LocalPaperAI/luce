@@ -5,6 +5,7 @@
 #   - /app/share/AppSetup/qml_eco3.0/main.qml (AppSetup modelUsm bridge)
 #   - /app/share/AppHomeScreen/qml_eco3.0/component/QMenuPageNoDrag.qml (luce Home tile)
 #   - /app/share/AppHomeScreen/qml_eco3.0/HomeScreen/QHMI_HomeScreenMain_Advanced.qml (LuceApp overlay)
+# Includes post-boot overlay self-heal so late boot services (e.g. ioniqApp) never hide luce's tile.
 set -eu
 
 BASE="${LUCE_BASE:-/rw_data/luce}"
@@ -30,6 +31,76 @@ smack_open() {
     fi
 }
 
+reload_proc() {
+    app="$1"
+    if command -v pkill >/dev/null 2>&1; then
+        pkill -TERM -x "$app" 2>/dev/null || true
+    elif command -v pidof >/dev/null 2>&1; then
+        pids="$(pidof "$app" 2>/dev/null || true)"
+        [ -n "$pids" ] && kill -TERM $pids 2>/dev/null || true
+    else
+        killall -TERM "$app" 2>/dev/null || true
+    fi
+}
+
+ensure_setup_bridge() {
+    if [ ! -f "$MAIN_QML" ] || [ ! -f "$SNIPPET" ]; then
+        return 1
+    fi
+    if grep -q "GEN5W_AMBIENT_SYNC_BRIDGE_START" "$MAIN_QML" 2>/dev/null; then
+        return 1
+    fi
+    last_brace="$(grep -n '^[[:space:]]*}[[:space:]]*$' "$MAIN_QML" | tail -n 1 | cut -d: -f1)"
+    [ -n "$last_brace" ] || return 1
+    lineno=0
+    : > "$RUN/main.qml.tmp"
+    while IFS= read -r line || [ -n "$line" ]; do
+        lineno=$((lineno + 1))
+        if [ "$lineno" -eq "$last_brace" ]; then
+            cat "$SNIPPET" >> "$RUN/main.qml.tmp"
+        fi
+        printf '%s\n' "$line" >> "$RUN/main.qml.tmp"
+    done < "$MAIN_QML"
+    mv -f "$RUN/main.qml.tmp" "$RUN/main.qml"
+    chmod 0644 "$RUN/main.qml"
+    smack_open "$RUN/main.qml"
+    mount --bind "$RUN/main.qml" "$MAIN_QML"
+    : > "$RUN/mounted_setup"
+    return 0
+}
+
+ensure_home_overlay() {
+    if [ ! -x "$PATCH_HOME" ] || [ ! -f "$BASE/ui/LuceApp.qml" ] || [ ! -f "$HOME_MENU_QML" ] || [ ! -f "$HOME_MAIN_QML" ]; then
+        return 1
+    fi
+    smack_open "$BASE/ui"
+    smack_open "$BASE/ui/LuceApp.qml"
+    smack_open "$BASE/ui/icon_luce.png"
+    [ -f "$BASE/ui/cabin_bg.png" ] && smack_open "$BASE/ui/cabin_bg.png"
+    [ -f "$BASE/ui/cabin_mask_upper.png" ] && smack_open "$BASE/ui/cabin_mask_upper.png"
+    [ -f "$BASE/ui/cabin_mask_lower.png" ] && smack_open "$BASE/ui/cabin_mask_lower.png"
+
+    if grep -q "LUCE_HOME_TILE_START" "$HOME_MENU_QML" 2>/dev/null && \
+       grep -q "LUCE_HOME_LOADER_START" "$HOME_MAIN_QML" 2>/dev/null; then
+        return 1
+    fi
+    if "$PATCH_HOME" "$HOME_MENU_QML" "$RUN/QMenuPageNoDrag.qml.tmp" \
+                     "$HOME_MAIN_QML" "$RUN/QHMI_HomeScreenMain_Advanced.qml.tmp" \
+                     "file://$BASE/ui"; then
+        mv -f "$RUN/QMenuPageNoDrag.qml.tmp" "$RUN/QMenuPageNoDrag.qml"
+        mv -f "$RUN/QHMI_HomeScreenMain_Advanced.qml.tmp" "$RUN/QHMI_HomeScreenMain_Advanced.qml"
+        chmod 0644 "$RUN/QMenuPageNoDrag.qml" "$RUN/QHMI_HomeScreenMain_Advanced.qml"
+        smack_open "$RUN/QMenuPageNoDrag.qml"
+        smack_open "$RUN/QHMI_HomeScreenMain_Advanced.qml"
+        mount --bind "$RUN/QMenuPageNoDrag.qml" "$HOME_MENU_QML"
+        mount --bind "$RUN/QHMI_HomeScreenMain_Advanced.qml" "$HOME_MAIN_QML"
+        : > "$RUN/mounted_home"
+        return 0
+    fi
+    echo "luce: WARNING: HomeScreen QML patch skipped (anchor mismatch)" >&2
+    return 1
+}
+
 mkdir -p "$RUN"
 smack_open "$RUN"
 
@@ -41,7 +112,7 @@ chmod 0666 /dev/shm/ambient_pcm_ring 2>/dev/null || true
 smack_open /dev/shm/ambient_pcm_ring
 
 # 2. Runtime ALSA extplug overlay on /etc/asound.conf
-if ! grep -q " $ASOUND_CONF " /proc/mounts 2>/dev/null; then
+if ! grep -q "LUCE_ALSA_TAP" "$ASOUND_CONF" 2>/dev/null; then
     HW_PCM="hw:0,2"
     if [ -r /proc/asound/pcm ] && ! grep -q "^00-02:" /proc/asound/pcm; then
         HW_PCM="hw:0,0"
@@ -75,56 +146,14 @@ EOF
     chmod 0644 "$RUN/asound.conf"
     smack_open "$RUN/asound.conf"
     mount --bind "$RUN/asound.conf" "$ASOUND_CONF"
+    : > "$RUN/mounted_asound"
 fi
 
-# 3. Runtime AppSetup main.qml bridge overlay
-if [ -f "$MAIN_QML" ] && [ -f "$SNIPPET" ] && ! grep -q " $MAIN_QML " /proc/mounts 2>/dev/null; then
-    if ! grep -q "GEN5W_AMBIENT_SYNC_BRIDGE_START" "$MAIN_QML"; then
-        awk '
-            { lines[NR] = $0 }
-            END {
-                last_brace = NR
-                for (i = NR; i >= 1; i--) {
-                    if (lines[i] ~ /^[[:space:]]*\}[[:space:]]*$/) {
-                        last_brace = i
-                        break
-                    }
-                }
-                for (i = 1; i < last_brace; i++) print lines[i]
-                while ((getline s < "'"$SNIPPET"'") > 0) print s
-                for (i = last_brace; i <= NR; i++) print lines[i]
-            }
-        ' "$MAIN_QML" > "$RUN/main.qml"
-        chmod 0644 "$RUN/main.qml"
-        smack_open "$RUN/main.qml"
-        mount --bind "$RUN/main.qml" "$MAIN_QML"
-    fi
-fi
+# 3. Runtime AppSetup main.qml bridge overlay & HomeScreen QML overlay
+ensure_setup_bridge || true
+ensure_home_overlay || true
 
-# 4. Runtime HomeScreen QML overlay (adds native "luce" tile & LuceApp.qml 1920x720 UI)
-if [ -x "$PATCH_HOME" ] && [ -f "$BASE/ui/LuceApp.qml" ] && [ -f "$HOME_MENU_QML" ] && [ -f "$HOME_MAIN_QML" ]; then
-    smack_open "$BASE/ui"
-    smack_open "$BASE/ui/LuceApp.qml"
-    smack_open "$BASE/ui/icon_luce.png"
-    [ -f "$BASE/ui/cabin_bg.png" ] && smack_open "$BASE/ui/cabin_bg.png"
-    [ -f "$BASE/ui/cabin_mask_upper.png" ] && smack_open "$BASE/ui/cabin_mask_upper.png"
-    [ -f "$BASE/ui/cabin_mask_lower.png" ] && smack_open "$BASE/ui/cabin_mask_lower.png"
-    if ! grep -q "LUCE_HOME_TILE_START" "$HOME_MENU_QML" || ! grep -q "LUCE_HOME_LOADER_START" "$HOME_MAIN_QML"; then
-        if "$PATCH_HOME" "$HOME_MENU_QML" "$RUN/QMenuPageNoDrag.qml" \
-                         "$HOME_MAIN_QML" "$RUN/QHMI_HomeScreenMain_Advanced.qml" \
-                         "file://$BASE/ui"; then
-            chmod 0644 "$RUN/QMenuPageNoDrag.qml" "$RUN/QHMI_HomeScreenMain_Advanced.qml"
-            smack_open "$RUN/QMenuPageNoDrag.qml"
-            smack_open "$RUN/QHMI_HomeScreenMain_Advanced.qml"
-            mount --bind "$RUN/QMenuPageNoDrag.qml" "$HOME_MENU_QML"
-            mount --bind "$RUN/QHMI_HomeScreenMain_Advanced.qml" "$HOME_MAIN_QML"
-        else
-            echo "luce: WARNING: HomeScreen QML patch skipped (anchor mismatch)" >&2
-        fi
-    fi
-fi
-
-# 5. Start luced daemon
+# 4. Start luced daemon
 if [ -f "$RUN/luced.pid" ] && kill -0 "$(cat "$RUN/luced.pid")" 2>/dev/null; then
     echo "luced already running (pid $(cat "$RUN/luced.pid"))"
     exit 0
@@ -139,5 +168,22 @@ set -- --port "$PORT" --settings "$BASE/settings.conf"
 [ -n "$BRIGHT_SYNC" ] && set -- "$@" --bright-sync "$BRIGHT_SYNC"
 
 "$DAEMON" "$@" >> "$RUN/luced.log" 2>&1 &
-echo $! > "$RUN/luced.pid"
-echo "luce started (pid $!, port=$PORT, settings=$BASE/settings.conf)"
+DAEMON_PID=$!
+echo "$DAEMON_PID" > "$RUN/luced.pid"
+
+# 5. Background post-boot self-heal: if a late boot service (e.g. ioniqApp) over-mounts
+#    HomeScreen or AppSetup QML a few seconds later without luce's block, layer luce back on top!
+(
+    for delay in 7 14; do
+        sleep "$delay"
+        [ -f "$RUN/luced.pid" ] && kill -0 "$(cat "$RUN/luced.pid" 2>/dev/null)" 2>/dev/null || exit 0
+        if ensure_setup_bridge; then
+            reload_proc AppSetup
+        fi
+        if ensure_home_overlay; then
+            reload_proc AppHomeScreen
+        fi
+    done
+) >/dev/null 2>&1 &
+
+echo "luce started (pid $DAEMON_PID, port=$PORT, settings=$BASE/settings.conf)"

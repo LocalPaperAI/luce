@@ -11,8 +11,8 @@ typedef struct {
 
 /*
  * Exact 64-entry IONIQ 6 "New HMC" custom ambient light wheel (color_mode == 1),
- * extracted directly from AppSetup .rodata (LUT_9f3ca0) and verified bit-for-bit
- * against live CAN 0x4AD / 0x05F TX frames on the Gen5W_L VM.
+ * extracted directly from AppSetup .rodata (LUT_9f3ca0 / LUT_9f42a0) and verified
+ * bit-for-bit against live CAN 0x4AD / 0x05F TX frames on the Gen5W_L VM.
  *
  *   0.. 5: Pale Mint -> Aqua Mint
  *   6.. 8: Electric Cyan -> Ice Blue
@@ -43,8 +43,8 @@ static const rgb8_t LUT_NEW_HMC_64[64] = {
 };
 
 /*
- * Legacy Gen5W_L 64-entry custom wheel (color_mode == 0), extracted from
- * AppSetup .rodata (LUT_9f39a0), used automatically if a car reports mode 0.
+ * Legacy Gen5W_L 64-entry custom wheel (color_mode == 0 / KMC), extracted from
+ * AppSetup .rodata (LUT_9f39a0 / LUT_9f3fa0), used automatically if a car reports mode 0.
  */
 static const rgb8_t LUT_LEGACY_64[64] = {
     {255,  50,  29}, {255,  68,  35}, {255,  80,  39}, {255, 105,  48},
@@ -94,40 +94,72 @@ static inline int map_hmc_idx(int hmc_idx, int color_mode) {
 }
 
 /*
- * Curated IONIQ 6 speed gradient (0 -> 165+ km/h) in canonical New HMC indices:
- * Calm Ice Blue -> Electric Cyan -> Aqua Mint -> Ocean Blue -> Cobalt ->
- * Indigo -> Royal Violet -> Neon Magenta -> Hot Crimson -> Fiery Red-Orange -> Track Red
+ * Strictly monotonic IONIQ 6 speed gradient (0 -> 155+ km/h) in New HMC indices.
+ * Eliminates the old low-speed blue -> mint-green -> blue zigzag, and guarantees
+ * every adjacent step has RGB squared distance > 1800 so no transition is ever blocked:
+ *   Band 0 (  0.. 18): # 6 Electric Cyan     ( 10, 255, 235)
+ *   Band 1 ( 18.. 35): # 8 Calm Ice Blue     (  0, 180, 255)
+ *   Band 2 ( 35.. 52): #12 Ocean Blue        (  0, 115, 254)
+ *   Band 3 ( 52.. 70): #15 Deep Cobalt       (  0,  62, 255)
+ *   Band 4 ( 70.. 88): #19 Electric Indigo   (100,   0, 255)
+ *   Band 5 ( 88..105): #25 Royal Violet      (143,   0, 255)
+ *   Band 6 (105..122): #31 Neon Magenta      (232,   0, 254)
+ *   Band 7 (122..138): #36 Hot Rose Crimson  (255,   0, 117)
+ *   Band 8 (138..155): #41 Ruby Crimson      (255,   0,  72)
+ *   Band 9 (155+    ): #44 Track Red         (255,   3,  10)
  */
-static const uint8_t SPEED_GRADIENT_HMC[] = {
-     8, /*   0 km/h: Calm Ice Blue     (  0, 180, 255) */
-     6, /*  15 km/h: Electric Cyan     ( 10, 255, 235) */
-     5, /*  30 km/h: Aqua Mint         ( 58, 255, 198) */
-    12, /*  45 km/h: Ocean Blue        (  0, 115, 254) */
-    15, /*  60 km/h: Deep Cobalt       (  0,  62, 255) */
-    18, /*  75 km/h: Electric Indigo   ( 81,   0, 255) */
-    25, /*  90 km/h: Royal Violet      (143,   0, 255) */
-    31, /* 105 km/h: Neon Magenta      (232,   0, 254) */
-    36, /* 120 km/h: Hot Rose Crimson  (255,   0, 117) */
-    42, /* 135 km/h: Ruby Red          (254,   0,  58) */
-    45, /* 150 km/h: Fiery Orange-Red  (254,  34,   0) */
-    43  /* 165+km/h: Track Red         (254,   0,  30) */
+#define SPEED_BAND_COUNT 10
+static const float SPEED_BAND_THRESH_KMH[SPEED_BAND_COUNT - 1] = {
+    18.0f, 35.0f, 52.0f, 70.0f, 88.0f, 105.0f, 122.0f, 138.0f, 155.0f
 };
-#define SPEED_GRADIENT_LEN ((int)(sizeof(SPEED_GRADIENT_HMC) / sizeof(SPEED_GRADIENT_HMC[0])))
+static const uint8_t SPEED_GRADIENT_HMC[SPEED_BAND_COUNT] = {
+    6, 8, 12, 15, 19, 25, 31, 36, 41, 44
+};
+static const uint8_t SPEED_ACCENT_HMC[SPEED_BAND_COUNT] = {
+    12, 15, 18, 23, 26, 30, 35, 40, 43, 46
+};
 
-static inline int speed_to_color_idx(float speed_kmh, int color_mode) {
+/*
+ * Schmitt-trigger speed band update: holds current_band unless speed crosses
+ * boundary +/- half_deadband_kmh, completely eliminating boundary chatter.
+ */
+static inline int update_speed_band_schmitt(float speed_kmh, int current_band, float half_deadband_kmh) {
     if (speed_kmh < 0.0f) speed_kmh = 0.0f;
-    int band = (int)(speed_kmh / 15.0f);
-    if (band >= SPEED_GRADIENT_LEN) band = SPEED_GRADIENT_LEN - 1;
+    if (half_deadband_kmh < 0.5f) half_deadband_kmh = 0.5f;
+
+    if (current_band < 0 || current_band >= SPEED_BAND_COUNT) {
+        int b = 0;
+        while (b < SPEED_BAND_COUNT - 1 && speed_kmh >= SPEED_BAND_THRESH_KMH[b]) {
+            b++;
+        }
+        return b;
+    }
+
+    int b = current_band;
+    while (b < SPEED_BAND_COUNT - 1 && speed_kmh >= (SPEED_BAND_THRESH_KMH[b] + half_deadband_kmh)) {
+        b++;
+    }
+    while (b > 0 && speed_kmh < (SPEED_BAND_THRESH_KMH[b - 1] - half_deadband_kmh)) {
+        b--;
+    }
+    return b;
+}
+
+static inline int speed_band_to_color_idx(int band, int color_mode) {
+    if (band < 0) band = 0;
+    if (band >= SPEED_BAND_COUNT) band = SPEED_BAND_COUNT - 1;
     return map_hmc_idx((int)SPEED_GRADIENT_HMC[band], color_mode);
 }
 
-/* Complementary lower-strip accent when in dual mode with silent audio / radio */
-static inline int speed_to_accent_idx(float speed_kmh, int color_mode) {
-    int hmc = 15;                     /* Deep Cobalt (0, 62, 255) */
-    if (speed_kmh >= 125.0f) hmc = 41; /* Crimson Glow (255, 0, 72) */
-    else if (speed_kmh >= 90.0f) hmc = 28; /* Vivid Violet (176, 0, 255) */
-    else if (speed_kmh >= 45.0f) hmc = 7;  /* Cyan Accent (0, 217, 245) */
-    return map_hmc_idx(hmc, color_mode);
+static inline int speed_band_to_accent_idx(int band, int color_mode) {
+    if (band < 0) band = 0;
+    if (band >= SPEED_BAND_COUNT) band = SPEED_BAND_COUNT - 1;
+    return map_hmc_idx((int)SPEED_ACCENT_HMC[band], color_mode);
+}
+
+static inline int speed_to_color_idx(float speed_kmh, int color_mode) {
+    int band = update_speed_band_schmitt(speed_kmh, -1, 1.0f);
+    return speed_band_to_color_idx(band, color_mode);
 }
 
 static inline int speed_to_brightness(float speed_kmh, int min_b, int max_b) {
@@ -144,35 +176,46 @@ static inline int speed_to_brightness(float speed_kmh, int min_b, int max_b) {
 }
 
 /*
- * Map musical spectral balance + energy (normalized 0..1) into vivid
- * IONIQ 6 New-HMC color indices:
- *   - Heavy bass drop / kick       -> Track Red / Crimson (43, 41)
- *   - Bass-heavy groove            -> Hot Pink / Neon Magenta / Royal Purple (35, 31, 24)
- *   - Bright treble / airy synth   -> Electric Cyan / Aqua Mint / Sunset Gold (6, 5, 60)
- *   - Balanced melodic / vocal     -> Indigo / Ocean Blue / Ice Blue (17, 12, 8)
+ * Musical mood + beat-accent mapping using smoothed spectral shares & beat phase.
+ *   - Beat onset punch alternates contrasting vivid hues (`beat_parity` 0/1) so every
+ *     beat-locked transition produces a crisp, unmistakable visual pulse!
+ *   - Sustained phrase mood smoothly tracks spectral balance without noise-floor flips.
  */
-static inline int music_to_color_idx(float energy, float bass_n, float mid_n,
-                                     float high_n, int beat, int color_mode) {
-    float sum = bass_n + mid_n + high_n + 1e-4f;
-    float bass_share = bass_n / sum;
-    float high_share = high_n / sum;
+static inline int music_to_color_idx(float energy, float bass_share, float high_share,
+                                     int beat_onset, int beat_parity, int color_mode) {
     int hmc;
 
-    if (beat && energy > 0.52f && bass_share > 0.40f) {
-        hmc = (energy > 0.75f) ? 43 : 41; /* Track Red / Crimson punch */
-    } else if (bass_share > 0.45f) {
-        if (energy > 0.65f) hmc = 35;      /* Hot Pink */
-        else if (energy > 0.38f) hmc = 31; /* Neon Magenta */
-        else hmc = 24;                     /* Royal Purple */
-    } else if (high_share > 0.35f) {
-        if (energy > 0.65f) hmc = 60;      /* Warm Sunset Gold */
-        else if (energy > 0.38f) hmc = 5;  /* Aqua Mint */
-        else hmc = 6;                      /* Electric Cyan */
+    if (beat_onset) {
+        if (bass_share > 0.44f) {
+            /* Heavy bass drop / kick: alternate Crimson Red <-> Neon Magenta / Hot Pink */
+            if (energy > 0.68f) {
+                hmc = (beat_parity & 1) ? 43 : 33;
+            } else {
+                hmc = (beat_parity & 1) ? 41 : 29;
+            }
+        } else if (high_share > 0.34f) {
+            /* Bright synth / snare / electro hit: alternate Electric Cyan <-> Sunset Gold */
+            hmc = (beat_parity & 1) ? 6 : 60;
+        } else {
+            /* Mid / pop / rock beat: alternate Vivid Violet <-> Electric Cobalt-Cyan */
+            hmc = (beat_parity & 1) ? 31 : 7;
+        }
+        return map_hmc_idx(hmc, color_mode);
+    }
+
+    if (bass_share > 0.48f) {
+        if (energy > 0.62f)      hmc = 36; /* Hot Rose Crimson */
+        else if (energy > 0.34f) hmc = 31; /* Neon Magenta */
+        else                     hmc = 25; /* Royal Violet */
+    } else if (high_share > 0.36f) {
+        if (energy > 0.62f)      hmc = 60; /* Warm Sunset Gold */
+        else if (energy > 0.34f) hmc = 5;  /* Aqua Mint */
+        else                     hmc = 6;  /* Electric Cyan */
     } else {
-        if (energy > 0.68f) hmc = 26;      /* Vivid Violet */
-        else if (energy > 0.45f) hmc = 17; /* Electric Indigo */
-        else if (energy > 0.25f) hmc = 11; /* Sky Cobalt */
-        else hmc = 8;                      /* Calm Ice Blue */
+        if (energy > 0.64f)      hmc = 28; /* Vivid Violet */
+        else if (energy > 0.40f) hmc = 18; /* Electric Indigo */
+        else if (energy > 0.20f) hmc = 12; /* Ocean Blue */
+        else                     hmc = 8;  /* Calm Ice Blue */
     }
     return map_hmc_idx(hmc, color_mode);
 }
@@ -180,43 +223,74 @@ static inline int music_to_color_idx(float energy, float bass_n, float mid_n,
 /*
  * Charging Progress Glow by HV Battery SoC % (0..100%):
  *   0..19%: Track Red        (43)
- *  20..39%: Warm Coral-Red   (48)
+ *  20..39%: Warm Coral-Red   (47)
  *  40..54%: Warm Amber Gold  (60)
  *  55..74%: Electric Cyan    ( 7)
  *  75..87%: Aqua Mint        ( 5)
- *  88..100%: Vivid Green-Mint( 3)
+ *  88..100%: Vivid Green-Mint( 4)
  */
 static inline int charge_soc_to_color_idx(float soc_pct, int color_mode) {
     int hmc;
     if (soc_pct < 20.0f)      hmc = 43;
-    else if (soc_pct < 40.0f) hmc = 48;
+    else if (soc_pct < 40.0f) hmc = 47;
     else if (soc_pct < 55.0f) hmc = 60;
     else if (soc_pct < 75.0f) hmc = 7;
     else if (soc_pct < 88.0f) hmc = 5;
-    else                      hmc = 3;
+    else                      hmc = 4;
     return map_hmc_idx(hmc, color_mode);
 }
 
 /*
- * Live EV Regen / Acceleration Visualizer from MG1 + MG2 signed power (kW):
- *  <= -65 kW : Heavy Regen      -> Vivid Mint Green  ( 4)
- *  <= -20 kW : Moderate Regen   -> Aqua Green        ( 5)
- *  -19..+34  : Coast / Cruise   -> Calm Ice Blue     ( 8)
- *  +35..+99  : Brisk Accel      -> Deep Cobalt       (15)
- * +100..+159 : Hard Accel       -> Neon Magenta      (31)
- * +160..+199 : Sport Pull       -> Fiery Orange-Red  (45)
- * >= +200 kW : Full Send        -> Track Red         (43)
+ * Schmitt-trigger EV Drivetrain Power Bands (kW) with +/- 7 kW deadband so
+ * steady cruising never flickers between colors:
+ *   Band 0 (<= -60 kW): Heavy Regen     -> Upper #5 Aqua-Green,   Lower #6 Electric Cyan
+ *   Band 1 (-59..-18 ): Moderate Regen  -> Upper #6 Electric Cyan, Lower #8 Ice Blue
+ *   Band 2 (-17..+38 ): Cruise / Coast  -> Upper #8 Calm Ice Blue, Lower #15 Deep Cobalt
+ *   Band 3 (+39..+95 ): Brisk Accel     -> Upper #18 Indigo,       Lower #15 Deep Cobalt
+ *   Band 4 (+96..+155): Hard Accel      -> Upper #31 Neon Magenta, Lower #25 Royal Violet
+ *   Band 5 (+156..205): Sport Pull      -> Upper #46 Red-Orange,   Lower #36 Crimson
+ *   Band 6 (> +205 kW): Full Send       -> Upper #44 Track Red,    Lower #44 Track Red
  */
-static inline int power_kw_to_color_idx(int power_kw, int color_mode) {
-    int hmc;
-    if (power_kw <= -65)      hmc = 4;
-    else if (power_kw <= -20) hmc = 5;
-    else if (power_kw < 35)   hmc = 8;
-    else if (power_kw < 100)  hmc = 15;
-    else if (power_kw < 160)  hmc = 31;
-    else if (power_kw < 200)  hmc = 45;
-    else                      hmc = 43;
-    return map_hmc_idx(hmc, color_mode);
+#define POWER_BAND_COUNT 7
+static const float POWER_BAND_THRESH_KW[POWER_BAND_COUNT - 1] = {
+    -60.0f, -18.0f, 38.0f, 95.0f, 155.0f, 205.0f
+};
+static const uint8_t POWER_UPPER_HMC[POWER_BAND_COUNT] = {
+    5, 6, 8, 18, 31, 46, 44
+};
+static const uint8_t POWER_LOWER_HMC[POWER_BAND_COUNT] = {
+    6, 8, 15, 15, 25, 36, 44
+};
+
+static inline int update_power_band_schmitt(float power_kw, int current_band, float half_deadband_kw) {
+    if (half_deadband_kw < 2.0f) half_deadband_kw = 2.0f;
+    if (current_band < 0 || current_band >= POWER_BAND_COUNT) {
+        int b = 0;
+        while (b < POWER_BAND_COUNT - 1 && power_kw >= POWER_BAND_THRESH_KW[b]) {
+            b++;
+        }
+        return b;
+    }
+    int b = current_band;
+    while (b < POWER_BAND_COUNT - 1 && power_kw >= (POWER_BAND_THRESH_KW[b] + half_deadband_kw)) {
+        b++;
+    }
+    while (b > 0 && power_kw < (POWER_BAND_THRESH_KW[b - 1] - half_deadband_kw)) {
+        b--;
+    }
+    return b;
+}
+
+static inline int power_band_to_upper_idx(int band, int color_mode) {
+    if (band < 0) band = 0;
+    if (band >= POWER_BAND_COUNT) band = POWER_BAND_COUNT - 1;
+    return map_hmc_idx((int)POWER_UPPER_HMC[band], color_mode);
+}
+
+static inline int power_band_to_lower_idx(int band, int color_mode) {
+    if (band < 0) band = 0;
+    if (band >= POWER_BAND_COUNT) band = POWER_BAND_COUNT - 1;
+    return map_hmc_idx((int)POWER_LOWER_HMC[band], color_mode);
 }
 
 static inline int lut_distance_sq(int idx_a, int idx_b, int color_mode) {

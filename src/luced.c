@@ -1,29 +1,30 @@
 /*
- * luced — luce v0.2: Hyundai IONIQ 6 Gen5W_L Reactive Ambient Light Daemon
+ * luced — luce v0.3: Hyundai IONIQ 6 Gen5W_L Reactive Ambient Light Daemon
  *
  * Verified live inputs:
  *   1. Vehicle Speed:
- *        - Primary: CAN CLU_01_20MS_1 (0x1AB 11-bit / 0x0681AA01 29-bit) on can0 & can1 (I-CAN):
+ *        - Primary: CAN CLU_01_20MS_1 (0x1AB 11-bit / 0x0681AA01 29-bit) on can0 & can1:
  *          CLU_DisSpdVal = (((B7 & 0x03) << 8) | B6) * 0.5, CLU_SpdUnitTyp = (B3 >> 6) & 0x03 (0=km/h, 1=mph)
  *        - Gen2 CAN fallback: CLU11 (0x4F1) on can0 & can1: (((B2 & 0x01) << 8) | B1) * 0.5, unit=(B2>>1)&1
- *        - Last-resort fallback: System D-Bus NotifySpeedValueEvent (0x8393) with 5-sample median + EMA smoothing
- *   2. Real-time Audio PCM: Lock-free 4-slot SHM ring (/dev/shm/ambient_pcm_ring) from ALSA extplug tap
+ *        - Last-resort fallback: System D-Bus NotifySpeedValueEvent (0x8393) with 5-sample median + EMA
+ *        - True Schmitt-trigger speed band hysteresis (+/- deadband across every boundary)
+ *   2. Real-time Audio PCM (Fixed-rate 40 Hz DSP):
+ *        - Lock-free 4-slot SHM ring (/dev/shm/ambient_pcm_ring) from ALSA extplug tap
+ *        - Dual-threshold noise gate (ignores ALSA dmix idle dither at ~0.004 RMS)
+ *        - 2-stage cascaded 3-band crossover + positive bass-flux onset detector
+ *        - Beat-locked TX scheduler: fires right on drum/onset attacks once cooldown allows
  *   3. EV Battery SoC & AC/DC Charging:
  *        - SoC%: 0x2FC / 0x0BC2FA02 (B7 * 0.5%), fallback 0x237 / 0x08C23502 (B2 * 0.5%)
- *        - IONIQ 6 VCMS Charging: 0x30B / 0x0C030A01 (VCMS_Rdy, DC/ACChargingStat),
- *          0x30D / 0x0C030A03 (VCMS_ChgAlarm_Stat/Subcode), fallback 0x326 & 0x25C
- *        - Charging kW: 0x3B7 / 0x0EC3B502 (OBC AC *0.1 kW), 0x30C / 0x30E (DC kW)
+ *        - Debounced union of 0x30B (VCMS_02_100MS_1) & 0x30D (VCMS_02_100MS_3), fallback 0x326 & 0x25C
  *   4. Live Regen / Acceleration (kW):
- *        - MG1 0x253 / 0x09425003 + MG2 0x2D8 / 0x0B42D503 (10-bit signed LE, -512..+510 kW)
+ *        - MG1 0x253 / 0x09425003 + MG2 0x2D8 / 0x0B42D503 (10-bit signed LE, EMA + +/-7 kW Schmitt bands)
  *   5. Safety & Body Signals:
- *        - Blind-Spot (BCW/RCCW/RCCA/SEA): 0x1BB/0x06C1BA01, 0x1E6/0x0781E501, 0x1E7/0x0781E502
- *        - Doors / Trunk / Hood: can0 0x411 & 0x414 + System D-Bus 0x834B & 0x8390(0x11)
- *        - Hazard Switch: optional passive can1 0x413 (ICU_04_200ms_high B3[3:2])
- *   6. Passive BCM Feedback: can0 0x455 (Upper RGB + Brightness) & 0x3FD (Lower RGB + Dual)
+ *        - Blind-Spot (BCW 0x1BB, RCCW 0x1E6, RCCA/SEA 0x1E7 — strict 1|2 warn check, rejects 0b11 sentinel)
+ *        - Doors / Trunk / Hood: authoritative can0 0x411 & 0x414 + reconciled D-Bus 0x834B & 0x8390(0x11)
+ *   6. Passive 10-bit BCM Feedback: can0 0x455 (Upper 10b RGB, Bright, DriveLink) & 0x3FD (Lower 10b RGB, Dual, SpeedSync)
  *
  * Output:
  *   Sanctioned AppSetup QML modelUsm bridge polling http://127.0.0.1:8790/cmd.
- *   Native AppSetup setters emit CAN 0x4AD / 0x05F + mandatory 120ms idle reset.
  *   Zero access-control bypass, zero binary spoofing, strict BCM EEPROM wear guard.
  */
 
@@ -62,10 +63,15 @@
 #include "palette.h"
 
 #define DEFAULT_PORT            8790
-#define TICK_MS                 25      /* 40 Hz DSP + CAN + HTTP loop */
-#define AUDIO_ACTIVE_HOLD_MS    2500
-#define ALERT_FAST_COOLDOWN_MS  350
+#define TICK_MS                 25      /* Strict 40 Hz DSP + lighting evaluation clock */
+#define AUDIO_ON_RMS_THRESH     0.015f  /* Above real-car ALSA dmix idle dither (~0.004) */
+#define AUDIO_OFF_RMS_THRESH    0.008f
+#define AUDIO_ACTIVE_HOLD_MS    2200
+#define BEAT_HOLD_MS            220
+#define ALERT_FAST_COOLDOWN_MS  360
 #define SIM_ALERT_HOLD_MS       3200
+#define BSM_STALE_MS            1500
+#define CHARGE_HOLD_MS          3500
 #define MAX_HOURLY_RING         8192
 
 typedef enum {
@@ -102,8 +108,9 @@ typedef struct {
     int rgb_dist_sq_thresh;
     int max_tx_per_hour;
 
-    /* Speed state */
+    /* Speed state + Schmitt band */
     float speed_kmh;
+    int cur_speed_band;
     float dbus_speed_kmh;
     float dbus_speed_raw_kmh;
     float dbus_med_ring[5];
@@ -118,9 +125,15 @@ typedef struct {
     float sim_speed_kmh;
     const char *speed_source;
 
-    /* EV Battery SoC & Charging state */
+    /* EV Battery SoC & Debounced Charging state */
     float ev_soc;            /* -1.0 if unknown */
     int vcms_ready;
+    int chg_30b_ac;
+    int chg_30b_dc;
+    int chg_30d_ac;
+    int chg_30d_dc;
+    int chg_30d_gen;
+    uint64_t last_chg_true_ms;
     int ev_charging;
     int ev_dc_charging;
     int ev_ac_charging;
@@ -132,24 +145,34 @@ typedef struct {
     float sim_soc;
     int sim_dc;
 
-    /* Live EV Drivetrain Power (MG1 + MG2 signed kW) */
+    /* Live EV Drivetrain Power (MG1 + MG2 signed kW + EMA + Schmitt band) */
     int mg1_kw;
     int mg2_kw;
     int mg1_valid;
     int mg2_valid;
     int ev_power_kw;
+    float ev_power_ema_kw;
+    int cur_power_band;
+    int regen_hold_ticks;
     int ev_power_valid;
+    uint64_t ev_power_ms;
     int sim_power_active;
     int sim_power_kw;
 
     /* Safety & Body signals */
     int door_can_mask;       /* bit0=FL,1=FR,2=RL,3=RR,4=Hood,5=Trunk */
+    uint64_t door_can_ms;
     int door_dbus_mask;      /* bit0..5 from 0x834B, bit6 from 0x8390 */
     int door_open;
+    int bsm_1bb_mask;        /* bit0=L, bit1=R */
+    int bsm_1e6_mask;
+    int bsm_1e7_mask;
+    uint64_t bsm_last_ms;
     int bsm_left;
     int bsm_right;
     int bsm_warn;
     int hazard_on;
+    uint64_t hazard_ms;
     int turn_left;
     int turn_right;
     uint64_t sim_bsm_until_ms;
@@ -158,19 +181,28 @@ typedef struct {
     const char *active_alert;
     int prev_alert_active;
 
-    /* Audio DSP state */
+    /* Fixed-40Hz Audio DSP + Onset Flux state */
     ambient_shm_t *shm;
     uint64_t slot_read_pos[AMBIENT_MAX_SLOTS];
     uint32_t slot_gen[AMBIENT_MAX_SLOTS];
-    float lp_bass;
-    float lp_mid;
+    float lp_bass1;
+    float lp_bass2;
+    float lp_mid1;
+    float lp_mid2;
     float agc_peak;
+    float prev_bass_n;
+    float flux_avg;
     float bass_avg;
     float energy_ema;
     float bass_ema;
     float mid_ema;
     float high_ema;
-    int beat_flag;
+    float bass_share_ema;
+    float high_share_ema;
+    int active_on_streak;
+    int beat_onset;          /* 1 on the exact 25ms tick a beat attack hits */
+    int beat_flag;           /* held 1 for BEAT_HOLD_MS for UI/telemetry */
+    int beat_parity;         /* alternates 0/1 on every beat TX for vivid contrast */
     uint64_t last_beat_ms;
     uint64_t last_audio_ms;
     int audio_active;
@@ -179,37 +211,44 @@ typedef struct {
     /* Bridge / OEM state snapshot */
     int bridge_seen;
     uint64_t bridge_last_ms;
-    int color_mode;          /* 1 = IONIQ 6 New HMC (LUT_9f3ca0), 0 = Legacy */
+    int setup_busy;          /* 1 while user has OEM Vehicle Settings open */
+    int color_mode;          /* Single-zone wheel LUT: 1 = New HMC, 0 = Legacy */
+    int dual_color_mode;     /* Dual-zone wheel LUT:   1 = New HMC, 0 = Legacy */
     int orig_captured;
+    int orig_mood_color;     /* modelUsm.usmLightIndoorMoodColor (restores OEM presets!) */
     int orig_upper;
     int orig_lower;
     int orig_single;
     int orig_bright;
     int drive_link;
+    int oem_speed_link;
 
-    /* BCM CAN passive feedback (0x455 / 0x3FD) */
+    /* BCM CAN passive 10-bit feedback (0x455 / 0x3FD) */
     int bcm_seen;
     uint8_t bcm_upper_rgb[3];
     uint8_t bcm_lower_rgb[3];
     int bcm_bright;
     int bcm_dual_mode;
+    int bcm_drive_link;
+    int bcm_speed_sync;
 
     /* Output command state sent to AppSetup QML bridge */
     uint64_t cmd_seq;
+    uint64_t fix_oem_seq;
     int cmd_active;
     int cmd_restore;
+    int cmd_force;           /* 1 forces bridge to bypass AppSetup cached-value no-op */
     int cmd_is_dual;
     int cmd_upper;
     int cmd_lower;
     int cmd_bright;
     int cmd_apply_bright;
+    int pending_force;
 
     /* Rate limiter / wear counters */
     int last_sent_upper;
     int last_sent_lower;
     int last_sent_bright;
-    float last_sent_speed;
-    float last_sent_lower_speed;
     int prev_regen_overlay_active;
     uint64_t last_upper_tx_ms;
     uint64_t last_lower_tx_ms;
@@ -220,6 +259,7 @@ typedef struct {
     uint64_t tx_rate_limited;
     uint64_t hourly_tx_ms[MAX_HOURLY_RING];
     uint32_t hourly_head;
+    uint32_t hourly_tail;
     uint32_t hourly_count;
 } app_state_t;
 
@@ -260,7 +300,7 @@ static const char *profile_name(wear_profile_t p) {
         case PROFILE_BALANCED: return "balanced";
         case PROFILE_PULSE:    return "pulse";
     }
-    return "safe";
+    return "balanced";
 }
 
 static void apply_profile(app_state_t *st, wear_profile_t p) {
@@ -269,18 +309,18 @@ static void apply_profile(app_state_t *st, wear_profile_t p) {
         case PROFILE_SAFE:
             st->min_interval_ms      = 2000;
             st->speed_hysteresis_kmh = 5.0f;
-            st->rgb_dist_sq_thresh   = 1600;
+            st->rgb_dist_sq_thresh   = 1500;
             st->max_tx_per_hour      = 1800;
             break;
         case PROFILE_BALANCED:
-            st->min_interval_ms      = 1000;
-            st->speed_hysteresis_kmh = 4.0f;
+            st->min_interval_ms      = 950;
+            st->speed_hysteresis_kmh = 4.5f;
             st->rgb_dist_sq_thresh   = 900;
             st->max_tx_per_hour      = 3600;
             break;
         case PROFILE_PULSE:
-            st->min_interval_ms      = 400;
-            st->speed_hysteresis_kmh = 3.0f;
+            st->min_interval_ms      = 450;
+            st->speed_hysteresis_kmh = 3.5f;
             st->rgb_dist_sq_thresh   = 400;
             st->max_tx_per_hour      = 7200;
             break;
@@ -294,6 +334,7 @@ static void save_settings(const app_state_t *st) {
     FILE *f = fopen(tmp, "w");
     if (!f) return;
     fprintf(f,
+        "schema=3\n"
         "lang=%s\n"
         "mode=%s\n"
         "profile=%s\n"
@@ -321,6 +362,7 @@ static void load_settings(app_state_t *st) {
     if (!st->settings_path || !st->settings_path[0]) return;
     FILE *f = fopen(st->settings_path, "r");
     if (!f) return;
+    int schema = 1;
     char line[128];
     while (fgets(line, sizeof(line), f)) {
         char *nl = strpbrk(line, "\r\n");
@@ -328,7 +370,9 @@ static void load_settings(app_state_t *st) {
         char *eq = strchr(line, '=');
         if (!eq) continue;
         *eq++ = '\0';
-        if (strcmp(line, "lang") == 0) {
+        if (strcmp(line, "schema") == 0) {
+            schema = atoi(eq);
+        } else if (strcmp(line, "lang") == 0) {
             snprintf(st->lang, sizeof(st->lang), "%s", (strcmp(eq, "en") == 0) ? "en" : "it");
         } else if (strcmp(line, "mode") == 0) {
             if (strcmp(eq, "off") == 0)         st->mode = MODE_OFF;
@@ -349,29 +393,40 @@ static void load_settings(app_state_t *st) {
         else if (strcmp(line, "alert_door") == 0)      st->alert_door = atoi(eq) ? 1 : 0;
     }
     fclose(f);
+
+    /* One-time migration from v0.1/v0.2 defaults (safe 2.0s + intrusive regen_overlay=1) */
+    if (schema < 3) {
+        if (st->profile == PROFILE_SAFE) apply_profile(st, PROFILE_BALANCED);
+        st->regen_overlay = 0;
+        save_settings(st);
+    }
 }
 
+/* O(1) amortized sliding-window hourly TX counter */
 static int hourly_tx_count(app_state_t *st, uint64_t t_ms) {
-    int count = 0;
-    uint32_t n = st->hourly_count < MAX_HOURLY_RING ? st->hourly_count : MAX_HOURLY_RING;
-    for (uint32_t i = 0; i < n; i++) {
-        uint64_t ts = st->hourly_tx_ms[i];
-        if (ts > 0 && t_ms >= ts && (t_ms - ts) < 3600000ULL) {
-            count++;
+    while (st->hourly_count > 0) {
+        uint64_t oldest = st->hourly_tx_ms[st->hourly_tail];
+        if (t_ms >= oldest && (t_ms - oldest) >= 3600000ULL) {
+            st->hourly_tail = (st->hourly_tail + 1u) % MAX_HOURLY_RING;
+            st->hourly_count--;
+        } else {
+            break;
         }
     }
-    return count;
+    return (int)st->hourly_count;
 }
 
 static void record_hourly_tx(app_state_t *st, uint64_t t_ms) {
+    if (st->hourly_count == MAX_HOURLY_RING) {
+        st->hourly_tail = (st->hourly_tail + 1u) % MAX_HOURLY_RING;
+        st->hourly_count--;
+    }
     st->hourly_tx_ms[st->hourly_head] = t_ms;
     st->hourly_head = (st->hourly_head + 1u) % MAX_HOURLY_RING;
-    if (st->hourly_count < MAX_HOURLY_RING) {
-        st->hourly_count++;
-    }
+    st->hourly_count++;
 }
 
-/* ---------------------- Shared Memory Audio Tap ---------------------- */
+/* ---------------------- Shared Memory Audio Tap & 40 Hz DSP ---------------------- */
 
 static ambient_shm_t *open_audio_shm(const char *path) {
     int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0666);
@@ -396,9 +451,15 @@ static ambient_shm_t *open_audio_shm(const char *path) {
     return shm;
 }
 
+/*
+ * Runs strictly once every TICK_MS (25 ms = 40 Hz), NEVER on random CAN wakeups.
+ */
 static void process_audio_dsp(app_state_t *st, uint64_t t_ms) {
+    st->beat_onset = 0;
+
     if (!st->shm || st->shm->magic != AMBIENT_SHM_MAGIC) {
         st->audio_active = 0;
+        st->beat_flag    = 0;
         return;
     }
 
@@ -413,21 +474,21 @@ static void process_audio_dsp(app_state_t *st, uint64_t t_ms) {
         uint32_t owner = atomic_load_explicit(&slot->owner_pid, memory_order_relaxed);
         if (owner == 0) continue;
         uint64_t last_ns = atomic_load_explicit(&slot->last_write_ns, memory_order_relaxed);
-        if (t_ns > last_ns && (t_ns - last_ns) > 500000000ULL) continue;
+        if (t_ns > last_ns && (t_ns - last_ns) > 400000000ULL) continue;
 
         uint32_t gen = atomic_load_explicit(&slot->generation, memory_order_acquire);
         uint64_t wpos = atomic_load_explicit(&slot->write_frames, memory_order_acquire);
 
         if (gen != st->slot_gen[s] || wpos < st->slot_read_pos[s]) {
             st->slot_gen[s] = gen;
-            st->slot_read_pos[s] = (wpos > 1024) ? (wpos - 1024) : 0;
+            st->slot_read_pos[s] = (wpos > 1200) ? (wpos - 1200) : 0;
         }
 
         uint64_t avail = wpos - st->slot_read_pos[s];
         if (avail == 0) continue;
         if (avail > AMBIENT_RING_FRAMES - 64) {
-            st->slot_read_pos[s] = wpos - 1024;
-            avail = 1024;
+            st->slot_read_pos[s] = wpos - 1200;
+            avail = 1200;
         }
         if (avail > 2048) {
             st->slot_read_pos[s] = wpos - 2048;
@@ -450,45 +511,55 @@ static void process_audio_dsp(app_state_t *st, uint64_t t_ms) {
         if (avail > max_frames) max_frames = (uint32_t)avail;
     }
 
+    if (st->beat_flag && (t_ms - st->last_beat_ms) > BEAT_HOLD_MS) {
+        st->beat_flag = 0;
+    }
+
     if (max_frames == 0) {
-        st->energy_ema *= 0.92f;
-        st->bass_ema   *= 0.92f;
-        st->mid_ema    *= 0.92f;
-        st->high_ema   *= 0.92f;
-        st->beat_flag   = 0;
-        if (t_ms > st->last_audio_ms + AUDIO_ACTIVE_HOLD_MS) {
+        st->active_on_streak = 0;
+        st->energy_ema *= 0.88f;
+        st->bass_ema   *= 0.88f;
+        st->mid_ema    *= 0.88f;
+        st->high_ema   *= 0.88f;
+        st->prev_bass_n *= 0.88f;
+        if (st->last_audio_ms == 0 || t_ms > st->last_audio_ms + AUDIO_ACTIVE_HOLD_MS) {
             st->audio_active = 0;
         }
         return;
     }
 
+    /* 2-stage cascaded 1-pole filters (~12 dB/oct) for cleaner kick-bass isolation */
     const float dt = 1.0f / (float)sample_rate;
-    const float rc_bass = 1.0f / (2.0f * 3.14159265f * 180.0f);
-    const float rc_mid  = 1.0f / (2.0f * 3.14159265f * 2400.0f);
+    const float rc_bass = 1.0f / (2.0f * 3.14159265f * 155.0f);
+    const float rc_mid  = 1.0f / (2.0f * 3.14159265f * 2200.0f);
     const float a_bass  = dt / (rc_bass + dt);
     const float a_mid   = dt / (rc_mid + dt);
 
     double sum_tot = 0.0, sum_bass = 0.0, sum_mid = 0.0, sum_high = 0.0;
-    float lpb = st->lp_bass;
-    float lpm = st->lp_mid;
+    float b1 = st->lp_bass1, b2 = st->lp_bass2;
+    float m1 = st->lp_mid1,  m2 = st->lp_mid2;
 
     for (uint32_t i = 0; i < max_frames; i++) {
         float x = mix_buf[i];
         if (x > 1.0f) x = 1.0f;
         if (x < -1.0f) x = -1.0f;
-        lpb += a_bass * (x - lpb);
-        lpm += a_mid  * (x - lpm);
-        float bass = lpb;
-        float mid  = lpm - lpb;
-        float high = x - lpm;
+
+        b1 += a_bass * (x - b1);
+        b2 += a_bass * (b1 - b2);
+        m1 += a_mid  * (x - m1);
+        m2 += a_mid  * (m1 - m2);
+
+        float bass = b2;
+        float mid  = m2 - b2;
+        float high = x - m2;
 
         sum_tot  += (double)x * x;
         sum_bass += (double)bass * bass;
         sum_mid  += (double)mid * mid;
         sum_high += (double)high * high;
     }
-    st->lp_bass = lpb;
-    st->lp_mid  = lpm;
+    st->lp_bass1 = b1; st->lp_bass2 = b2;
+    st->lp_mid1  = m1; st->lp_mid2  = m2;
 
     float inv_n    = 1.0f / (float)max_frames;
     float rms_tot  = sqrtf((float)(sum_tot * inv_n));
@@ -496,37 +567,75 @@ static void process_audio_dsp(app_state_t *st, uint64_t t_ms) {
     float rms_mid  = sqrtf((float)(sum_mid * inv_n));
     float rms_high = sqrtf((float)(sum_high * inv_n));
 
-    if (rms_tot > 0.004f) {
-        st->last_audio_ms = t_ms;
-        st->audio_active  = 1;
-    } else if (t_ms > st->last_audio_ms + AUDIO_ACTIVE_HOLD_MS) {
-        st->audio_active  = 0;
-    }
-
-    if (rms_tot > st->agc_peak) {
-        st->agc_peak += 0.18f * (rms_tot - st->agc_peak);
+    /* Dual-threshold noise gate: immune to Gen5W ALSA dmix idle dither (~0.004 RMS) */
+    if (rms_tot >= AUDIO_ON_RMS_THRESH) {
+        if (st->active_on_streak < 10) st->active_on_streak++;
+        if (st->active_on_streak >= 2) {
+            st->audio_active  = 1;
+            st->last_audio_ms = t_ms;
+        }
     } else {
-        st->agc_peak += 0.012f * (rms_tot - st->agc_peak);
+        st->active_on_streak = 0;
+        if (rms_tot >= AUDIO_OFF_RMS_THRESH && st->audio_active) {
+            st->last_audio_ms = t_ms;
+        } else if (st->last_audio_ms == 0 || t_ms > st->last_audio_ms + AUDIO_ACTIVE_HOLD_MS) {
+            st->audio_active = 0;
+        }
     }
-    if (st->agc_peak < 0.03f) st->agc_peak = 0.03f;
 
-    float norm_scale = 1.0f / (st->agc_peak * 0.70f);
+    /* Below active gate: decay envelopes cleanly and NEVER update spectral ratios from noise */
+    if (rms_tot < AUDIO_OFF_RMS_THRESH) {
+        st->energy_ema  *= 0.86f;
+        st->bass_ema    *= 0.86f;
+        st->mid_ema     *= 0.86f;
+        st->high_ema    *= 0.86f;
+        st->prev_bass_n *= 0.85f;
+        st->flux_avg    *= 0.96f;
+        return;
+    }
+
+    /* Fast attack / musical release AGC (floor 0.045 prevents boosting quiet hiss) */
+    if (rms_tot > st->agc_peak) {
+        st->agc_peak += 0.24f * (rms_tot - st->agc_peak);
+    } else {
+        st->agc_peak += 0.015f * (rms_tot - st->agc_peak);
+    }
+    if (st->agc_peak < 0.045f) st->agc_peak = 0.045f;
+
+    float norm_scale = 1.0f / (st->agc_peak * 0.72f);
     float e_n = fminf(1.0f, rms_tot  * norm_scale);
-    float b_n = fminf(1.0f, rms_bass * norm_scale * 1.35f);
-    float m_n = fminf(1.0f, rms_mid  * norm_scale * 1.30f);
-    float h_n = fminf(1.0f, rms_high * norm_scale * 1.65f);
+    float b_n = fminf(1.0f, rms_bass * norm_scale * 1.45f);
+    float m_n = fminf(1.0f, rms_mid  * norm_scale * 1.25f);
+    float h_n = fminf(1.0f, rms_high * norm_scale * 1.70f);
 
-    st->energy_ema += 0.38f * (e_n - st->energy_ema);
-    st->bass_ema   += 0.42f * (b_n - st->bass_ema);
-    st->mid_ema    += 0.32f * (m_n - st->mid_ema);
-    st->high_ema   += 0.35f * (h_n - st->high_ema);
+    st->energy_ema += 0.35f * (e_n - st->energy_ema);
+    st->bass_ema   += 0.45f * (b_n - st->bass_ema);
+    st->mid_ema    += 0.30f * (m_n - st->mid_ema);
+    st->high_ema   += 0.32f * (h_n - st->high_ema);
 
-    st->bass_avg += 0.06f * (b_n - st->bass_avg);
-    if (b_n > 0.18f && b_n > st->bass_avg * 1.25f && (t_ms - st->last_beat_ms) > 220) {
+    /* Smoothed spectral balance (only updated when real musical energy is present) */
+    if (rms_tot >= 0.012f) {
+        float sum = b_n + m_n + h_n + 1e-4f;
+        float b_share = b_n / sum;
+        float h_share = h_n / sum;
+        st->bass_share_ema += 0.18f * (b_share - st->bass_share_ema);
+        st->high_share_ema += 0.18f * (h_share - st->high_share_ema);
+    }
+
+    /* Positive bass-onset spectral flux detector for tight drum/drop beat lock */
+    float bass_flux = (b_n > st->prev_bass_n) ? (b_n - st->prev_bass_n) : 0.0f;
+    st->prev_bass_n = b_n;
+    st->bass_avg   += 0.07f * (b_n - st->bass_avg);
+    st->flux_avg   += 0.10f * (bass_flux - st->flux_avg);
+
+    if (st->audio_active &&
+        b_n > 0.22f &&
+        b_n > (st->bass_avg * 1.18f + 0.04f) &&
+        bass_flux > (st->flux_avg * 1.55f + 0.075f) &&
+        (t_ms - st->last_beat_ms) > 210) {
+        st->beat_onset   = 1;
         st->beat_flag    = 1;
         st->last_beat_ms = t_ms;
-    } else if ((t_ms - st->last_beat_ms) > 180) {
-        st->beat_flag = 0;
     }
 }
 
@@ -591,8 +700,8 @@ static float filter_dbus_speed(app_state_t *st, float raw_kmh) {
     if (raw_kmh <= 0.5f && med <= 1.0f) {
         return 0.0f;
     }
-    /* Gentle EMA over the spike-rejected median so MICOM pulse jitter never flickers colors */
-    return st->dbus_speed_kmh + 0.20f * (med - st->dbus_speed_kmh);
+    /* Spike-rejected 5-sample median + gentle EMA so MICOM pulse jitter never flickers */
+    return st->dbus_speed_kmh + 0.18f * (med - st->dbus_speed_kmh);
 }
 
 static void poll_dbus_signals(DBusConnection **connp, app_state_t *st, uint64_t t_ms) {
@@ -627,13 +736,14 @@ static void poll_dbus_signals(DBusConnection **connp, app_state_t *st, uint64_t 
             /* 0x834B: B0[7:4]=FL/FR/RL/RR open, B1[0]=Trunk open, B1[1]=Hood open */
             if (dbus_read_byte_array(msg, &bytes, &len) && len >= 2) {
                 int m = ((bytes[0] >> 4) & 0x0F) | ((bytes[1] & 0x03) << 4);
-                st->door_dbus_mask = (st->door_dbus_mask & ~0x3F) | m;
+                if (m == 0) st->door_dbus_mask = 0;
+                else        st->door_dbus_mask = (st->door_dbus_mask & ~0x3F) | m;
             }
         } else if (dbus_message_is_signal(msg, "com.lge.car.micom.ihu", "NotifyETCCarIFStatusEvent")) {
             /* 0x8390: type=0x11 -> aggregate door open (value=0/1) */
             if (dbus_read_byte_array(msg, &bytes, &len) && len >= 2 && bytes[0] == 0x11) {
-                if (bytes[1]) st->door_dbus_mask |= (1 << 6);
-                else          st->door_dbus_mask &= ~(1 << 6);
+                if (bytes[1] == 1) st->door_dbus_mask |= (1 << 6);
+                else               st->door_dbus_mask = 0;
             }
         }
         dbus_message_unref(msg);
@@ -657,7 +767,6 @@ static int open_can_socket(const char *ifname, int is_can1) {
     }
 
     if (is_can1) {
-        /* can1 (I-CAN): Cluster display speed (CLU_01_20MS_1 + CLU11 fallback) + Hazard switch (0x413) */
         struct can_filter f1[] = {
             { .can_id = 0x1AB,                         .can_mask = CAN_SFF_MASK },
             { .can_id = 0x0681AA01 | CAN_EFF_FLAG,     .can_mask = CAN_EFF_MASK | CAN_EFF_FLAG },
@@ -666,7 +775,6 @@ static int open_can_socket(const char *ifname, int is_can1) {
         };
         (void)setsockopt(fd, SOL_CAN_RAW, CAN_RAW_FILTER, f1, sizeof(f1));
     } else {
-        /* can0: Both 11-bit (CAN_TYPE=2) and 29-bit extended (CAN_TYPE=3 3DHighExt) IDs */
         struct can_filter f0[] = {
             /* Speed (CLU_01_20MS_1 + Gen2 CLU11 fallback) */
             { .can_id = 0x1AB,                         .can_mask = CAN_SFF_MASK },
@@ -729,13 +837,19 @@ static int open_can_socket(const char *ifname, int is_can1) {
 #endif
 }
 
+static inline uint64_t load_le64(const uint8_t *d) {
+    return (uint64_t)d[0] |
+           ((uint64_t)d[1] << 8) |
+           ((uint64_t)d[2] << 16) |
+           ((uint64_t)d[3] << 24) |
+           ((uint64_t)d[4] << 32) |
+           ((uint64_t)d[5] << 40) |
+           ((uint64_t)d[6] << 48) |
+           ((uint64_t)d[7] << 56);
+}
+
 static inline int decode_clu_01_speed(const uint8_t *d, uint8_t dlc, float *out_kmh) {
     if (dlc < 8) return 0;
-    /* CLU_01_20MS_1 (0x1AB / 0x0681AA01):
-     *   CLU_DisSpdVal  = 10-bit Intel LE at bits 48..57 -> ((d[7] & 0x03) << 8) | d[6], scale 0.5
-     *   CLU_SpdUnitTyp = 2-bit at bits 30..31 -> (d[3] >> 6) & 0x03 (0=km/h, 1=mph)
-     *   0x3FE / 0x3FF  = invalid / error sentinel (511 after *0.5)
-     */
     uint16_t raw = (uint16_t)(((d[7] & 0x03u) << 8) | d[6]);
     if (raw >= 0x3FEu) return 0;
     float spd = (float)raw * 0.5f;
@@ -748,10 +862,6 @@ static inline int decode_clu_01_speed(const uint8_t *d, uint8_t dlc, float *out_
 
 static inline int decode_clu11_speed(const uint8_t *d, uint8_t dlc, float *out_kmh) {
     if (dlc < 3) return 0;
-    /* CLU11 (0x4F1, Gen2 fallback):
-     *   CF_Clu_Vanz     = 9-bit Intel LE at bits 8..16 -> ((d[2] & 0x01) << 8) | d[1], scale 0.5
-     *   CF_Clu_VanzUnit = bit 17 -> (d[2] >> 1) & 0x01 (0=km/h, 1=mph)
-     */
     uint16_t raw = (uint16_t)(((d[2] & 0x01u) << 8) | d[1]);
     if (raw >= 0x1FEu) return 0;
     float spd = (float)raw * 0.5f;
@@ -763,16 +873,39 @@ static inline int decode_clu11_speed(const uint8_t *d, uint8_t dlc, float *out_k
 
 static inline int decode_signed_10bit_kw(const uint8_t *d, int *out_kw) {
     uint16_t raw = (uint16_t)d[5] | ((uint16_t)(d[6] & 0x03u) << 8);
-    if (raw == 0x1FFu) return 0; /* sentinel: invalid */
+    if (raw == 0x1FFu || raw == 0x3FFu) return 0;
     if (raw >= 512u) *out_kw = (int)raw - 1024;
     else             *out_kw = (int)raw;
     return 1;
 }
 
+/* Only 1 (Stage 1 Warn) or 2 (Stage 2 Urgent) are real warnings; 3 (0b11) is Hyundai CAN invalid/off sentinel! */
+static inline int is_active_2bit_warn(uint8_t v) {
+    return (v == 1u || v == 2u) ? 1 : 0;
+}
+
+#ifdef __linux__
 static void update_charge_kw(app_state_t *st) {
-    if (st->ev_ac_kw > 0.05f)           st->ev_charge_kw = st->ev_ac_kw;
+    if (st->ev_ac_kw > 0.05f)            st->ev_charge_kw = st->ev_ac_kw;
     else if (st->ev_dc_derate_kw > 0.5f) st->ev_charge_kw = st->ev_dc_derate_kw;
     else                                 st->ev_charge_kw = st->ev_dc_evse_kw;
+}
+#endif
+
+static void reconcile_vcms_charging(app_state_t *st, uint64_t t_ms) {
+    int ac = st->chg_30b_ac || st->chg_30d_ac;
+    int dc = st->chg_30b_dc || st->chg_30d_dc;
+    int any = ac || dc || st->chg_30d_gen;
+    if (any) {
+        st->last_chg_true_ms = t_ms;
+        st->ev_ac_charging   = ac ? 1 : 0;
+        st->ev_dc_charging   = dc ? 1 : 0;
+        st->ev_charging      = 1;
+    } else if (st->last_chg_true_ms == 0 || (t_ms - st->last_chg_true_ms) >= CHARGE_HOLD_MS) {
+        st->ev_ac_charging = 0;
+        st->ev_dc_charging = 0;
+        st->ev_charging    = 0;
+    }
 }
 
 static void poll_can_frames(int can_fd, int is_can1, app_state_t *st, uint64_t t_ms) {
@@ -784,7 +917,6 @@ static void poll_can_frames(int can_fd, int is_can1, app_state_t *st, uint64_t t
         uint32_t id = cf.can_id & (is_ext ? CAN_EFF_MASK : CAN_SFF_MASK);
         const uint8_t *d = cf.data;
 
-        /* Cluster display speed can arrive on can0 (B/M-CAN gateway), can1 (I-CAN), or can2 */
         if ((!is_ext && id == 0x1AB) || (is_ext && id == 0x0681AA01)) {
             float spd = 0.0f;
             if (decode_clu_01_speed(d, cf.can_dlc, &spd)) {
@@ -809,6 +941,7 @@ static void poll_can_frames(int can_fd, int is_can1, app_state_t *st, uint64_t t
         if (is_can1 == 1) {
             if (!is_ext && id == 0x413 && cf.can_dlc >= 4) {
                 st->hazard_on = (((d[3] >> 2) & 0x03u) == 1u) ? 1 : 0;
+                st->hazard_ms = t_ms;
             }
             continue;
         }
@@ -817,19 +950,42 @@ static void poll_can_frames(int can_fd, int is_can1, app_state_t *st, uint64_t t
         }
 
         if (!is_ext && id == 0x455 && cf.can_dlc >= 6) {
+            /* Exact 3DHigh 0x455 layout (table 0x9fa6a0):
+             *   d0[4:0]: brightness (1..11 -> UI 0..10)
+             *   d2..d5 (bit 16 len 10, bit 26 len 10, bit 36 len 10): Upper 10-bit RGB
+             *   d5[7:6]: Link to Drive Mode (2 = ON, 1 = OFF)
+             */
             st->bcm_seen = 1;
-            int br = (d[0] & 0x1Fu);
+            int br = (int)(d[0] & 0x1Fu);
             if (br > 0) br -= 1;
             st->bcm_bright = br;
-            st->bcm_upper_rgb[0] = d[3];
-            st->bcm_upper_rgb[1] = d[4];
-            st->bcm_upper_rgb[2] = d[5];
-        } else if (!is_ext && id == 0x3FD && cf.can_dlc >= 7) {
+            uint64_t w = load_le64(d);
+            uint16_t r10 = (uint16_t)((w >> 16) & 0x3FFu);
+            uint16_t g10 = (uint16_t)((w >> 26) & 0x3FFu);
+            uint16_t b10 = (uint16_t)((w >> 36) & 0x3FFu);
+            if (r10 < 0x200u) st->bcm_upper_rgb[0] = (uint8_t)(r10 & 0xFFu);
+            if (g10 < 0x200u) st->bcm_upper_rgb[1] = (uint8_t)(g10 & 0xFFu);
+            if (b10 < 0x200u) st->bcm_upper_rgb[2] = (uint8_t)(b10 & 0xFFu);
+            uint8_t dl = (d[5] >> 6) & 0x03u;
+            if (dl == 1u || dl == 2u) st->bcm_drive_link = (dl == 2u) ? 1 : 0;
+        } else if (!is_ext && id == 0x3FD && cf.can_dlc >= 5) {
+            /* Exact 3DHigh 0x3FD layout (table 0x9fa640):
+             *   d0[1:0]: OEM Sync with Speed (2 = ON, 1 = OFF)
+             *   d0[3:2]: Zone Mode (1 = Single, 2 = Dual)
+             *   bit 4 len 10, bit 14 len 10, bit 24 len 10: Lower 10-bit RGB
+             */
             st->bcm_seen = 1;
-            st->bcm_dual_mode = ((d[0] >> 2) & 0x03u) == 2 ? 1 : 0;
-            st->bcm_lower_rgb[0] = d[4];
-            st->bcm_lower_rgb[1] = d[5];
-            st->bcm_lower_rgb[2] = d[6];
+            uint8_t sp = d[0] & 0x03u;
+            uint8_t zm = (d[0] >> 2) & 0x03u;
+            if (sp == 1u || sp == 2u) st->bcm_speed_sync = (sp == 2u) ? 1 : 0;
+            if (zm == 1u || zm == 2u) st->bcm_dual_mode  = (zm == 2u) ? 1 : 0;
+            uint64_t w = load_le64(d);
+            uint16_t r10 = (uint16_t)((w >> 4)  & 0x3FFu);
+            uint16_t g10 = (uint16_t)((w >> 14) & 0x3FFu);
+            uint16_t b10 = (uint16_t)((w >> 24) & 0x3FFu);
+            if (r10 < 0x200u) st->bcm_lower_rgb[0] = (uint8_t)(r10 & 0xFFu);
+            if (g10 < 0x200u) st->bcm_lower_rgb[1] = (uint8_t)(g10 & 0xFFu);
+            if (b10 < 0x200u) st->bcm_lower_rgb[2] = (uint8_t)(b10 & 0xFFu);
         } else if (((!is_ext && id == 0x2FC) || (is_ext && id == 0x0BC2FA02)) && cf.can_dlc >= 8) {
             if (d[7] <= 200u) st->ev_soc = (float)d[7] * 0.5f;
         } else if (((!is_ext && id == 0x237) || (is_ext && id == 0x08C23502)) && cf.can_dlc >= 3) {
@@ -839,19 +995,17 @@ static void poll_can_frames(int can_fd, int is_can1, app_state_t *st, uint64_t t
             uint8_t dc  = (d[6] >> 2) & 0x03u;
             uint8_t ac  = (d[6] >> 4) & 0x03u;
             if (rdy == 1u) st->vcms_ready = 1;
-            st->ev_dc_charging = (dc == 1u) ? 1 : 0;
-            st->ev_ac_charging = (ac == 1u) ? 1 : 0;
-            st->ev_charging    = (st->ev_dc_charging || st->ev_ac_charging) ? 1 : 0;
+            st->chg_30b_dc = (dc == 1u) ? 1 : 0;
+            st->chg_30b_ac = (ac == 1u) ? 1 : 0;
+            reconcile_vcms_charging(st, t_ms);
         } else if (((!is_ext && id == 0x30D) || (is_ext && id == 0x0C030A03)) && cf.can_dlc >= 8) {
             uint8_t stat = d[7] & 0x0Fu;
             uint8_t sub  = (d[7] >> 4) & 0x0Fu;
-            int ac = (stat == 2u || sub == 1u);
-            int dc = (stat == 3u || sub == 2u);
-            int gen = (stat == 7u || stat == 8u || stat == 10u);
-            st->vcms_ready     = 1;
-            st->ev_ac_charging = ac ? 1 : 0;
-            st->ev_dc_charging = dc ? 1 : 0;
-            st->ev_charging    = (ac || dc || gen) ? 1 : 0;
+            st->vcms_ready  = 1;
+            st->chg_30d_ac  = (stat == 2u || sub == 1u) ? 1 : 0;
+            st->chg_30d_dc  = (stat == 3u || sub == 2u) ? 1 : 0;
+            st->chg_30d_gen = (stat == 7u || stat == 8u || stat == 10u) ? 1 : 0;
+            reconcile_vcms_charging(st, t_ms);
         } else if (((!is_ext && id == 0x326) || (is_ext && id == 0x0C832501)) && cf.can_dlc >= 5) {
             if (!st->vcms_ready) {
                 int chg = (d[4] & 0x03u) == 1u;
@@ -879,18 +1033,20 @@ static void poll_can_frames(int can_fd, int is_can1, app_state_t *st, uint64_t t
         } else if (((!is_ext && id == 0x253) || (is_ext && id == 0x09425003)) && cf.can_dlc >= 7) {
             int kw = 0;
             if (decode_signed_10bit_kw(d, &kw)) {
-                st->mg1_kw    = kw;
-                st->mg1_valid = 1;
+                st->mg1_kw         = kw;
+                st->mg1_valid      = 1;
                 st->ev_power_kw    = st->mg1_kw + (st->mg2_valid ? st->mg2_kw : 0);
                 st->ev_power_valid = 1;
+                st->ev_power_ms    = t_ms;
             }
         } else if (((!is_ext && id == 0x2D8) || (is_ext && id == 0x0B42D503)) && cf.can_dlc >= 7) {
             int kw = 0;
             if (decode_signed_10bit_kw(d, &kw)) {
-                st->mg2_kw    = kw;
-                st->mg2_valid = 1;
+                st->mg2_kw         = kw;
+                st->mg2_valid      = 1;
                 st->ev_power_kw    = (st->mg1_valid ? st->mg1_kw : 0) + st->mg2_kw;
                 st->ev_power_valid = 1;
+                st->ev_power_ms    = t_ms;
             }
         } else if (!is_ext && id == 0x411 && cf.can_dlc >= 8) {
             int m = 0;
@@ -900,26 +1056,36 @@ static void poll_can_frames(int can_fd, int is_can1, app_state_t *st, uint64_t t
             if ((d[7] & 0x03u) == 1u)        m |= (1 << 3); /* RR */
             if (((d[5] >> 4) & 0x03u) == 1u) m |= (1 << 4); /* Hood */
             st->door_can_mask = (st->door_can_mask & (1 << 5)) | m;
+            st->door_can_ms   = t_ms;
+            if (st->door_can_mask == 0) {
+                /* Reconcile stale D-Bus bit when CAN authoritatively shows all doors closed */
+                st->door_dbus_mask = 0;
+            }
         } else if (!is_ext && id == 0x414 && cf.can_dlc >= 3) {
             if (((d[2] >> 4) & 0x03u) == 1u) st->door_can_mask |= (1 << 5);
             else                             st->door_can_mask &= ~(1 << 5);
+            st->door_can_ms = t_ms;
+            if (st->door_can_mask == 0) {
+                st->door_dbus_mask = 0;
+            }
         } else if (((!is_ext && id == 0x1BB) || (is_ext && id == 0x06C1BA01)) && cf.can_dlc >= 5) {
-            uint8_t lw = (d[4] >> 2) & 0x03u;
-            uint8_t rw = (d[4] >> 4) & 0x03u;
-            st->bsm_left  = (lw == 1u || lw == 2u) ? 1 : 0;
-            st->bsm_right = (rw == 1u || rw == 2u) ? 1 : 0;
+            int l = is_active_2bit_warn((d[4] >> 2) & 0x03u);
+            int r = is_active_2bit_warn((d[4] >> 4) & 0x03u);
+            st->bsm_1bb_mask = (l ? 1 : 0) | (r ? 2 : 0);
+            st->bsm_last_ms  = t_ms;
         } else if (((!is_ext && id == 0x1E6) || (is_ext && id == 0x0781E501)) && cf.can_dlc >= 5) {
-            uint8_t lw = (d[4] >> 2) & 0x03u;
-            uint8_t rw = (d[4] >> 4) & 0x03u;
-            if (lw == 1u) st->bsm_left = 1;  else if (lw == 0u) st->bsm_left = 0;
-            if (rw == 1u) st->bsm_right = 1; else if (rw == 0u) st->bsm_right = 0;
+            int l = is_active_2bit_warn((d[4] >> 2) & 0x03u);
+            int r = is_active_2bit_warn((d[4] >> 4) & 0x03u);
+            st->bsm_1e6_mask = (l ? 1 : 0) | (r ? 2 : 0);
+            st->bsm_last_ms  = t_ms;
         } else if (((!is_ext && id == 0x1E7) || (is_ext && id == 0x0781E502)) && cf.can_dlc >= 5) {
-            int rl = ((d[0] >> 6) & 0x03u) >= 1u;
-            int rr = (d[1] & 0x03u) >= 1u;
-            int sl = ((d[3] >> 6) & 0x03u) >= 1u;
-            int sr = (d[4] & 0x03u) >= 1u;
-            if (rl || sl) st->bsm_left = 1;
-            if (rr || sr) st->bsm_right = 1;
+            /* Fixed: strictly reject 0b11 invalid sentinel and ALWAYS clear when returning to 0! */
+            int rl = is_active_2bit_warn((d[0] >> 6) & 0x03u);
+            int rr = is_active_2bit_warn(d[1] & 0x03u);
+            int sl = is_active_2bit_warn((d[3] >> 6) & 0x03u);
+            int sr = is_active_2bit_warn(d[4] & 0x03u);
+            st->bsm_1e7_mask = ((rl || sl) ? 1 : 0) | ((rr || sr) ? 2 : 0);
+            st->bsm_last_ms  = t_ms;
         }
     }
 #else
@@ -934,7 +1100,6 @@ static void update_derived_inputs(app_state_t *st, uint64_t t_ms) {
         st->speed_kmh    = st->sim_speed_kmh;
         st->speed_source = "sim";
     } else if (st->can_speed_ms > 0 && (t_ms - st->can_speed_ms) < 5000) {
-        /* Prefer exact digital cluster display speed from CAN (CLU_01_20MS_1) over MICOM D-Bus pulse */
         st->speed_kmh    = st->can_speed_kmh;
         st->speed_source = st->can_speed_bus ? st->can_speed_bus : "can0";
     } else if (st->dbus_speed_ms > 0 && (t_ms - st->dbus_speed_ms) < 5000) {
@@ -950,10 +1115,51 @@ static void update_derived_inputs(app_state_t *st, uint64_t t_ms) {
         st->speed_source = "none";
     }
 
-    st->door_open = (st->door_can_mask != 0 || st->door_dbus_mask != 0 || t_ms < st->sim_door_until_ms) ? 1 : 0;
+    /* Schmitt-trigger speed band update (half-deadband = speed_hysteresis_kmh * 0.5) */
+    float half_hyst = st->sim_speed_active ? 0.5f : (st->speed_hysteresis_kmh * 0.5f);
+    st->cur_speed_band = update_speed_band_schmitt(st->speed_kmh, st->cur_speed_band, half_hyst);
+
+    /* Smooth drivetrain power EMA + +/-7 kW Schmitt band */
+    if (st->sim_power_active) {
+        st->ev_power_ema_kw = (float)st->sim_power_kw;
+        st->cur_power_band  = update_power_band_schmitt(st->ev_power_ema_kw, -1, 2.0f);
+    } else if (st->ev_power_valid) {
+        st->ev_power_ema_kw += 0.20f * ((float)st->ev_power_kw - st->ev_power_ema_kw);
+        st->cur_power_band   = update_power_band_schmitt(st->ev_power_ema_kw, st->cur_power_band, 7.0f);
+    }
+
+    /* Reconcile charging hold-off timer even if VCMS frames stop */
+    if (st->vcms_ready) {
+        reconcile_vcms_charging(st, t_ms);
+    }
+
+    /* Authoritative CAN door state when CAN is awake; D-Bus fallback only when CAN is asleep */
+    int can_doors_live = (st->door_can_ms > 0 && (t_ms - st->door_can_ms) < 2500);
+    int real_door = can_doors_live ? (st->door_can_mask != 0) : (st->door_dbus_mask != 0);
+    st->door_open = (real_door || t_ms < st->sim_door_until_ms) ? 1 : 0;
+
+    /* Auto-expire BSM masks if CAN frames stop arriving */
+    int bsm_mask = 0;
+    if (st->bsm_last_ms > 0 && (t_ms - st->bsm_last_ms) < BSM_STALE_MS) {
+        bsm_mask = st->bsm_1bb_mask | st->bsm_1e6_mask | st->bsm_1e7_mask;
+    } else {
+        st->bsm_1bb_mask = st->bsm_1e6_mask = st->bsm_1e7_mask = 0;
+    }
+    st->bsm_left  = (bsm_mask & 1) ? 1 : 0;
+    st->bsm_right = (bsm_mask & 2) ? 1 : 0;
     st->bsm_warn  = (st->bsm_left || st->bsm_right || t_ms < st->sim_bsm_until_ms) ? 1 : 0;
-    st->turn_left = (st->hazard_on || t_ms < st->sim_turn_until_ms) ? 1 : 0;
+
+    if (st->hazard_ms > 0 && (t_ms - st->hazard_ms) > 2000) {
+        st->hazard_on = 0;
+    }
+    st->turn_left  = (st->hazard_on || t_ms < st->sim_turn_until_ms) ? 1 : 0;
     st->turn_right = st->hazard_on ? 1 : 0;
+
+    /* Reflect hardware BCM drive-link / speed-sync if CAN feedback is active */
+    if (st->bcm_seen) {
+        if (st->bcm_drive_link) st->drive_link = 1;
+        if (st->bcm_speed_sync) st->oem_speed_link = 1;
+    }
 }
 
 static void evaluate_lighting(app_state_t *st, uint64_t t_ms) {
@@ -961,6 +1167,11 @@ static void evaluate_lighting(app_state_t *st, uint64_t t_ms) {
 
     if (st->mode == MODE_OFF) {
         st->active_alert = "none";
+        return;
+    }
+
+    /* Never fight the user while they have Hyundai's OEM Vehicle Settings open */
+    if (st->setup_busy) {
         return;
     }
 
@@ -973,23 +1184,32 @@ static void evaluate_lighting(app_state_t *st, uint64_t t_ms) {
     int charging_now = st->sim_charge_active ? 1 : st->ev_charging;
     float soc_now    = st->sim_charge_active ? st->sim_soc : (st->ev_soc >= 0.0f ? st->ev_soc : 50.0f);
     int power_valid  = st->sim_power_active ? 1 : st->ev_power_valid;
-    int power_now    = st->sim_power_active ? st->sim_power_kw : st->ev_power_kw;
+    float power_now  = st->ev_power_ema_kw;
 
-    int want_dual = (st->mode == MODE_DUAL || st->mode == MODE_REGEN);
-    int eff_cm = want_dual ? 1 : st->color_mode;
-    int target_upper  = st->last_sent_upper >= 0 ? st->last_sent_upper : map_hmc_idx(8, eff_cm);
-    int target_lower  = st->last_sent_lower >= 0 ? st->last_sent_lower : map_hmc_idx(15, eff_cm);
-    int target_bright = st->orig_captured ? st->orig_bright : 6;
+    int want_dual     = (st->mode == MODE_DUAL || st->mode == MODE_REGEN);
+    int eff_cm        = want_dual ? st->dual_color_mode : st->color_mode;
+    int target_upper  = st->last_sent_upper >= 0 ? st->last_sent_upper : map_hmc_idx(6, eff_cm);
+    int target_lower  = st->last_sent_lower >= 0 ? st->last_sent_lower : map_hmc_idx(12, eff_cm);
+    int target_bright = st->orig_captured ? st->orig_bright : 7;
     int want_bright   = st->bright_sync;
-    int fast_event    = 0;
+    int fast_event    = st->pending_force ? 1 : 0;
+    int music_upper   = 0;
+    int music_lower   = 0;
+
+    /* Sustained regen/pull check for optional overlay (350 ms = 14 ticks at 40 Hz, prevents micro-lift flicker) */
+    if (st->regen_overlay && power_valid && (power_now <= -55.0f || power_now >= 145.0f)) {
+        if (st->regen_hold_ticks < 20) st->regen_hold_ticks++;
+    } else if (!power_valid || (power_now > -40.0f && power_now < 125.0f)) {
+        st->regen_hold_ticks = 0;
+    }
+    int regen_overlay_ready = (st->sim_power_active && st->regen_overlay) || (st->regen_hold_ticks >= 14);
 
     /* 1. Highest priority: Safety & Body Accent Overlays */
     st->active_alert = "none";
     if (st->alert_bsm && st->bsm_warn) {
         st->active_alert = "bsm";
         want_dual     = 0;
-        eff_cm        = st->color_mode;
-        target_upper  = map_hmc_idx(43, eff_cm); /* Track Red */
+        target_upper  = map_hmc_idx(44, eff_cm); /* Track Red */
         target_lower  = target_upper;
         target_bright = 10;
         want_bright   = 1;
@@ -997,57 +1217,53 @@ static void evaluate_lighting(app_state_t *st, uint64_t t_ms) {
     } else if (st->alert_turn && (st->hazard_on || st->turn_left || st->turn_right)) {
         st->active_alert = st->hazard_on ? "hazard" : "turn";
         want_dual     = 1;
-        eff_cm        = 1;
-        target_upper  = map_hmc_idx(60, 1); /* Warm Amber Gold */
-        target_lower  = map_hmc_idx(48, 1);
+        target_upper  = map_hmc_idx(60, eff_cm); /* Warm Amber Gold */
+        target_lower  = map_hmc_idx(47, eff_cm);
         fast_event    = 1;
     } else if (st->alert_door && st->door_open) {
         st->active_alert = "door";
         want_dual     = 1;
-        eff_cm        = 1;
-        target_upper  = map_hmc_idx(0, 1);  /* Bright Pale Welcome Mint-White */
-        target_lower  = map_hmc_idx(6, 1);  /* Electric Cyan */
+        target_upper  = map_hmc_idx(0, eff_cm);  /* Bright Welcome Mint-White */
+        target_lower  = map_hmc_idx(6, eff_cm);  /* Electric Cyan */
         target_bright = 9;
         want_bright   = 1;
         fast_event    = 1;
     } else {
-        /* If an alert just cleared, allow immediate restoration to active driving mode */
         if (st->prev_alert_active) {
-            fast_event = 1;
+            fast_event        = 1;
+            st->pending_force = 1;
         }
 
         /* 2. Charging Progress Glow (explicit Charge mode OR Auto-Charge while plugged in) */
         if (st->mode == MODE_CHARGE || (st->auto_charge && charging_now)) {
             want_dual    = 0;
-            eff_cm       = st->color_mode;
             target_upper = charge_soc_to_color_idx(soc_now, eff_cm);
             target_lower = target_upper;
-            /* Gentle slow breathing pulse while charging (every 4s, minimal EEPROM writes) */
-            if (st->bright_sync || charging_now) {
-                int phase = (int)((t_ms / 4000ULL) & 1ULL);
+            /* Respect EEPROM wear: only modulate brightness while charging if bright_sync is ON, at 30s cadence */
+            if (st->bright_sync) {
+                int phase = (int)((t_ms / 30000ULL) & 1ULL);
                 target_bright = phase ? 8 : 5;
                 want_bright   = 1;
             }
         }
-        /* 3. Dedicated Regen / Acceleration Visualizer */
+        /* 3. Dedicated Regen / Acceleration Visualizer (EMA + +/-7 kW Schmitt bands) */
         else if (st->mode == MODE_REGEN) {
             want_dual = 1;
-            eff_cm    = 1;
-            int kw = power_valid ? power_now : 0;
-            target_upper = power_kw_to_color_idx(kw, 1);
-            target_lower = (kw <= -20) ? map_hmc_idx(6, 1) : ((kw >= 100) ? map_hmc_idx(41, 1) : map_hmc_idx(12, 1));
+            int pb = power_valid ? st->cur_power_band : 2;
+            target_upper = power_band_to_upper_idx(pb, eff_cm);
+            target_lower = power_band_to_lower_idx(pb, eff_cm);
             if (st->bright_sync) {
-                int mag = abs(kw);
+                int mag = (int)fabsf(power_now);
                 int b = st->min_bright + (mag * (st->max_bright - st->min_bright)) / 200;
                 if (b > st->max_bright) b = st->max_bright;
                 target_bright = b;
             }
         }
-        /* 4. Base Speed / Music / Dual modes (with optional live Regen/Accel upper overlay) */
+        /* 4. Base Speed / Music / Dual modes */
         else if (st->mode == MODE_SPEED) {
-            target_upper = speed_to_color_idx(st->speed_kmh, eff_cm);
-            if (st->regen_overlay && power_valid && (power_now <= -35 || power_now >= 140)) {
-                target_upper = power_kw_to_color_idx(power_now, eff_cm);
+            target_upper = speed_band_to_color_idx(st->cur_speed_band, eff_cm);
+            if (regen_overlay_ready) {
+                target_upper = power_band_to_upper_idx(st->cur_power_band, eff_cm);
             }
             target_lower = target_upper;
             if (st->bright_sync) {
@@ -1055,105 +1271,114 @@ static void evaluate_lighting(app_state_t *st, uint64_t t_ms) {
             }
         } else if (st->mode == MODE_MUSIC) {
             if (st->audio_active) {
-                int c = music_to_color_idx(st->energy_ema, st->bass_ema, st->mid_ema,
-                                           st->high_ema, st->beat_flag, eff_cm);
+                music_upper = 1;
+                int next_parity = st->beat_onset ? (st->beat_parity ^ 1) : st->beat_parity;
+                int c = music_to_color_idx(st->energy_ema, st->bass_share_ema,
+                                           st->high_share_ema, st->beat_onset, next_parity, eff_cm);
                 target_upper = c;
                 target_lower = c;
                 if (st->bright_sync) {
-                    int base = st->orig_captured ? st->orig_bright : 6;
+                    int base = st->orig_captured ? st->orig_bright : 7;
                     int b = base - 2 + (int)(st->energy_ema * 5.0f + 0.5f);
                     if (b < st->min_bright) b = st->min_bright;
                     if (b > st->max_bright) b = st->max_bright;
                     target_bright = b;
                 }
             } else {
-                target_upper = speed_to_color_idx(st->speed_kmh, eff_cm);
+                target_upper = speed_band_to_color_idx(st->cur_speed_band, eff_cm);
                 target_lower = target_upper;
             }
         } else if (st->mode == MODE_DUAL) {
-            target_upper = speed_to_color_idx(st->speed_kmh, 1);
-            if (st->regen_overlay && power_valid && (power_now <= -35 || power_now >= 140)) {
-                target_upper = power_kw_to_color_idx(power_now, 1);
+            target_upper = speed_band_to_color_idx(st->cur_speed_band, eff_cm);
+            if (regen_overlay_ready) {
+                target_upper = power_band_to_upper_idx(st->cur_power_band, eff_cm);
             }
             if (st->audio_active) {
-                target_lower = music_to_color_idx(st->energy_ema, st->bass_ema, st->mid_ema,
-                                                  st->high_ema, st->beat_flag, 1);
+                music_lower = 1;
+                int next_parity = st->beat_onset ? (st->beat_parity ^ 1) : st->beat_parity;
+                target_lower = music_to_color_idx(st->energy_ema, st->bass_share_ema,
+                                                  st->high_share_ema, st->beat_onset, next_parity, eff_cm);
             } else {
-                target_lower = speed_to_accent_idx(st->speed_kmh, 1);
+                target_lower = speed_band_to_accent_idx(st->cur_speed_band, eff_cm);
             }
             if (st->bright_sync) {
-                if (st->audio_active) {
-                    int base = st->orig_captured ? st->orig_bright : 6;
-                    int b = base - 1 + (int)(st->energy_ema * 4.0f + 0.5f);
-                    if (b < st->min_bright) b = st->min_bright;
-                    if (b > st->max_bright) b = st->max_bright;
-                    target_bright = b;
-                } else {
-                    target_bright = speed_to_brightness(st->speed_kmh, st->min_bright, st->max_bright);
-                }
+                target_bright = speed_to_brightness(st->speed_kmh, st->min_bright, st->max_bright);
             }
         }
     }
 
-    st->prev_alert_active = (strcmp(st->active_alert, "none") != 0) ? 1 : 0;
+    int alert_now = (strcmp(st->active_alert, "none") != 0) ? 1 : 0;
+    st->prev_alert_active = alert_now;
 
     uint64_t cooldown_ms = fast_event ? ALERT_FAST_COOLDOWN_MS : st->min_interval_ms;
+    int force_flag = st->pending_force || (want_dual != st->cmd_is_dual);
     int changed = 0;
+    int consumed_beat = 0;
 
-    int regen_overlay_active = (!fast_event && !charging_now && st->regen_overlay && power_valid &&
-                                (power_now <= -35 || power_now >= 140) &&
-                                (st->mode == MODE_SPEED || st->mode == MODE_DUAL));
+    if (regen_overlay_ready != st->prev_regen_overlay_active) {
+        force_flag = 1;
+        st->prev_regen_overlay_active = regen_overlay_ready;
+    }
 
     /* Upper / Single zone check */
-    if (target_upper != st->last_sent_upper || want_dual != st->cmd_is_dual) {
-        int pure_speed = (!fast_event && !charging_now && !regen_overlay_active &&
-                          !st->prev_regen_overlay_active &&
-                          (st->mode == MODE_SPEED || st->mode == MODE_DUAL));
-        int pass_hyst = fast_event || (st->last_sent_upper < 0) || (want_dual != st->cmd_is_dual) ||
+    if (force_flag || target_upper != st->last_sent_upper) {
+        int pass_hyst = fast_event || force_flag || (st->last_sent_upper < 0) ||
+                        (st->mode == MODE_SPEED || st->mode == MODE_DUAL || st->mode == MODE_REGEN) ||
                         (lut_distance_sq(target_upper, st->last_sent_upper, eff_cm) >= st->rgb_dist_sq_thresh);
-        if (pure_speed && st->last_sent_upper >= 0) {
-            if (fabsf(st->speed_kmh - st->last_sent_speed) < st->speed_hysteresis_kmh) {
-                pass_hyst = 0;
+
+        uint64_t elapsed = (st->last_upper_tx_ms == 0) ? 999999ULL : (t_ms - st->last_upper_tx_ms);
+        int timing_ok = (elapsed >= cooldown_ms);
+
+        /* Beat-locked music scheduling: once cooldown has elapsed, wait for an actual beat attack
+         * unless >= cooldown + 1100 ms has passed (smooth ambient/vocal phrase drift). */
+        if (timing_ok && music_upper && !fast_event && !force_flag && st->last_upper_tx_ms != 0) {
+            if (!st->beat_onset && elapsed < (cooldown_ms + 1100ULL)) {
+                timing_ok = 0;
             }
         }
+
         if (pass_hyst) {
-            if (st->last_upper_tx_ms == 0 || (t_ms - st->last_upper_tx_ms) >= cooldown_ms) {
+            if (timing_ok) {
                 st->cmd_upper        = target_upper;
                 st->cmd_is_dual      = want_dual;
                 st->last_sent_upper  = target_upper;
-                st->last_sent_speed  = st->speed_kmh;
                 st->last_upper_tx_ms = t_ms;
                 st->tx_count_upper++;
                 record_hourly_tx(st, t_ms);
+                if (music_upper && st->beat_onset) consumed_beat = 1;
                 changed = 1;
-            } else {
+            } else if (elapsed < cooldown_ms) {
                 st->tx_rate_limited++;
             }
         }
     }
-    st->prev_regen_overlay_active = regen_overlay_active;
 
     /* Lower zone check (only when dual-zone is active) */
-    if (want_dual && target_lower != st->last_sent_lower) {
-        int pure_speed_lower = (!fast_event && !charging_now && st->mode == MODE_DUAL && !st->audio_active);
-        int pass_hyst = fast_event || (st->last_sent_lower < 0) ||
+    if (want_dual && (force_flag || target_lower != st->last_sent_lower)) {
+        int pass_hyst = fast_event || force_flag || (st->last_sent_lower < 0) ||
+                        (!music_lower) ||
                         (lut_distance_sq(target_lower, st->last_sent_lower, eff_cm) >= st->rgb_dist_sq_thresh);
-        if (pure_speed_lower && st->last_sent_lower >= 0) {
-            if (fabsf(st->speed_kmh - st->last_sent_lower_speed) < st->speed_hysteresis_kmh) {
-                pass_hyst = 0;
+
+        uint64_t elapsed = (st->last_lower_tx_ms == 0) ? 999999ULL : (t_ms - st->last_lower_tx_ms);
+        int timing_ok = (elapsed >= cooldown_ms);
+
+        if (timing_ok && music_lower && !fast_event && !force_flag && st->last_lower_tx_ms != 0) {
+            if (!st->beat_onset && elapsed < (cooldown_ms + 1100ULL)) {
+                timing_ok = 0;
             }
         }
+
         if (pass_hyst) {
-            if (st->last_lower_tx_ms == 0 || (t_ms - st->last_lower_tx_ms) >= cooldown_ms) {
-                st->cmd_lower             = target_lower;
-                st->cmd_is_dual           = 1;
-                st->last_sent_lower       = target_lower;
-                st->last_sent_lower_speed = st->speed_kmh;
-                st->last_lower_tx_ms      = t_ms;
+            if (timing_ok) {
+                st->cmd_lower        = target_lower;
+                st->cmd_is_dual      = 1;
+                st->last_sent_lower  = target_lower;
+                st->last_lower_tx_ms = t_ms;
                 st->tx_count_lower++;
                 record_hourly_tx(st, t_ms);
+                if (music_lower && st->beat_onset) consumed_beat = 1;
                 changed = 1;
-            } else {
+            } else if (elapsed < cooldown_ms) {
                 st->tx_rate_limited++;
             }
         }
@@ -1162,8 +1387,10 @@ static void evaluate_lighting(app_state_t *st, uint64_t t_ms) {
     }
 
     /* Brightness check */
-    if (want_bright && target_bright != st->last_sent_bright) {
-        if (st->last_bright_tx_ms == 0 || (t_ms - st->last_bright_tx_ms) >= cooldown_ms) {
+    if (want_bright && (force_flag || target_bright != st->last_sent_bright)) {
+        uint64_t b_cool = cooldown_ms < 1200ULL ? 1200ULL : cooldown_ms;
+        if (fast_event) b_cool = ALERT_FAST_COOLDOWN_MS;
+        if (st->last_bright_tx_ms == 0 || (t_ms - st->last_bright_tx_ms) >= b_cool) {
             st->cmd_bright        = target_bright;
             st->cmd_apply_bright  = 1;
             st->last_sent_bright  = target_bright;
@@ -1178,9 +1405,15 @@ static void evaluate_lighting(app_state_t *st, uint64_t t_ms) {
         st->cmd_apply_bright = 0;
     }
 
+    if (consumed_beat) {
+        st->beat_parity ^= 1;
+    }
+
     if (changed) {
-        st->cmd_active  = 1;
-        st->cmd_restore = 0;
+        st->cmd_active    = 1;
+        st->cmd_restore   = 0;
+        st->cmd_force     = force_flag ? 1 : 0;
+        st->pending_force = 0;
         st->cmd_seq++;
     }
 }
@@ -1190,31 +1423,32 @@ static void trigger_mode_change(app_state_t *st, sync_mode_t new_mode) {
     st->mode = new_mode;
 
     if (new_mode == MODE_OFF) {
-        st->cmd_active = 0;
+        st->cmd_active    = 0;
+        st->pending_force = 0;
         if (old_mode != MODE_OFF && st->orig_captured) {
             st->cmd_upper        = st->orig_upper;
             st->cmd_lower        = st->orig_lower;
             st->cmd_bright       = st->orig_bright;
             st->cmd_apply_bright = 1;
             st->cmd_restore      = 1;
+            st->cmd_force        = 1;
             st->cmd_is_dual      = 1;
             st->cmd_seq++;
         }
-        st->last_sent_upper        = -1;
-        st->last_sent_lower        = -1;
-        st->last_sent_bright       = -1;
-        st->last_sent_speed        = -999.0f;
-        st->last_sent_lower_speed  = -999.0f;
+        st->last_sent_upper  = -1;
+        st->last_sent_lower  = -1;
+        st->last_sent_bright = -1;
     } else {
-        st->last_sent_upper        = -1;
-        st->last_sent_lower        = -1;
-        st->last_sent_bright       = -1;
-        st->last_sent_speed        = -999.0f;
-        st->last_sent_lower_speed  = -999.0f;
-        st->last_upper_tx_ms       = 0;
+        st->cur_speed_band    = -1;
+        st->cur_power_band    = -1;
+        st->last_sent_upper   = -1;
+        st->last_sent_lower   = -1;
+        st->last_sent_bright  = -1;
+        st->last_upper_tx_ms  = 0;
         st->last_lower_tx_ms  = 0;
         st->last_bright_tx_ms = 0;
         st->cmd_restore       = 0;
+        st->pending_force     = 1;
         st->cmd_apply_bright  = st->bright_sync ? 1 : 0;
     }
 }
@@ -1274,7 +1508,7 @@ static const char INDEX_HTML[] =
 ".bar{height:24px;border-radius:12px;margin:6px 0;transition:background .3s}.m{height:10px;background:#1e2c44;border-radius:6px;overflow:hidden}"
 ".m>div{height:100%;background:#18d8fc;transition:width .1s}pre{font-size:12px;color:#9bb0d3;overflow:auto}"
 ".warn{color:#ffb347;font-size:13px}"
-"</style></head><body><h1>luce · IONIQ 6</h1>"
+"</style></head><body><h1>luce v0.3 · IONIQ 6</h1>"
 "<div class=card><div><b>Mode</b></div><div class=row>"
 "<button id=m_dual onclick=\"setM('dual')\">Dual</button>"
 "<button id=m_speed onclick=\"setM('speed')\">Speed</button>"
@@ -1284,8 +1518,8 @@ static const char INDEX_HTML[] =
 "<button id=m_off onclick=\"setM('off')\">Off (Restore)</button></div>"
 "<div><b>BCM EEPROM Profile</b></div><div class=row>"
 "<button id=p_safe onclick=\"setP('safe')\">Safe (2.0s)</button>"
-"<button id=p_balanced onclick=\"setP('balanced')\">Balanced (1.0s)</button>"
-"<button id=p_pulse onclick=\"setP('pulse')\">Pulse (0.4s)</button></div></div>"
+"<button id=p_balanced onclick=\"setP('balanced')\">Balanced (0.95s)</button>"
+"<button id=p_pulse onclick=\"setP('pulse')\">Pulse (0.45s)</button></div></div>"
 "<div class=card><div>Upper (<span id=u_lbl>-</span>)</div><div id=u_bar class=bar></div>"
 "<div>Lower (<span id=l_lbl>-</span>)</div><div id=l_bar class=bar></div>"
 "<div>Speed: <b id=spd>0</b> km/h | SoC: <b id=soc>--</b> | Power: <b id=pwr>--</b> | Alert: <b id=al>none</b> | TX/hr: <b id=txh>0</b></div>"
@@ -1309,7 +1543,7 @@ static const char INDEX_HTML[] =
 "document.getElementById('txh').textContent=d.tx_last_hour+'/'+d.max_tx_per_hour;"
 "document.getElementById('mb').style.width=Math.round(d.audio_bass*100)+'%';"
 "document.getElementById('me').style.width=Math.round(d.audio_energy*100)+'%';"
-"let w='';if(d.drive_link)w+='OEM Link to drive mode is ON. ';if(!d.eeprom_safe)w+='Pulse profile increases EEPROM writes.';"
+"let w='';if(d.drive_link)w+='OEM Link to drive mode is ON. ';if(d.oem_speed_link)w+='OEM Sync light with speed is ON. ';"
 "document.getElementById('warn').textContent=w;"
 "document.getElementById('raw').textContent=JSON.stringify(d,null,2);});}"
 "setInterval(poll,450);poll();</script></body></html>";
@@ -1330,65 +1564,97 @@ static void handle_http_client(int cfd, app_state_t *st, uint64_t t_ms) {
     char *query = strchr(target, '?');
     if (query) *query++ = '\0';
 
-    char body[3072];
+    char body[3400];
 
     if (strcmp(target, "/cmd") == 0) {
         st->bridge_seen    = 1;
         st->bridge_last_ms = t_ms;
         int len = snprintf(body, sizeof(body),
-            "{\"seq\":%llu,\"active\":%d,\"zone\":\"%s\",\"upper\":%d,\"lower\":%d,"
+            "{\"seq\":%llu,\"fix_oem_seq\":%llu,\"active\":%d,\"force\":%d,\"zone\":\"%s\","
+            "\"upper\":%d,\"lower\":%d,\"single\":%d,\"mood_color\":%d,"
             "\"brightness\":%d,\"apply_bright\":%d,\"restore\":%d}\n",
             (unsigned long long)st->cmd_seq,
+            (unsigned long long)st->fix_oem_seq,
             st->cmd_active,
+            st->cmd_force,
             st->cmd_is_dual ? "dual" : "single",
             st->cmd_upper,
             st->cmd_lower,
+            st->orig_single,
+            st->orig_mood_color,
             st->cmd_bright,
             st->cmd_apply_bright,
             st->cmd_restore);
         send_http(cfd, 200, "application/json", body, (size_t)len);
     } else if (strcmp(target, "/report") == 0) {
+        int was_seen       = st->bridge_seen;
         st->bridge_seen    = 1;
         st->bridge_last_ms = t_ms;
-        int u = 0, l = 0, s = 0, b = 6, dl = 0, cm = 1;
-        int has_u = query_get_int(query, "upper", &u);
-        int has_l = query_get_int(query, "lower", &l);
-        int has_s = query_get_int(query, "single", &s);
-        int has_b = query_get_int(query, "bright", &b);
-        if (query_get_int(query, "color_mode", &cm) && cm == 1) st->color_mode = 1;
-        if (query_get_int(query, "drive_link", &dl)) st->drive_link = dl ? 1 : 0;
-        if ((!st->orig_captured || (st->mode == MODE_OFF && has_b && b > 0)) && (has_u || has_s)) {
-            if (has_b && b > 0) {
-                st->orig_upper    = (has_u && u >= 0 && u < 64) ? u : ((has_s && s >= 0 && s < 64) ? s : 8);
-                st->orig_lower    = (has_l && l >= 0 && l < 64) ? l : st->orig_upper;
-                st->orig_single   = (has_s && s >= 0 && s < 64) ? s : st->orig_upper;
-                st->orig_bright   = (b >= 1 && b <= 10) ? b : 6;
-                st->orig_captured = 1;
+        int u = 0, l = 0, s = 0, mc = -1, b = 0, dl = 0, sl = 0, cm = 1, dcm = 1, busy = 0;
+        int has_u  = query_get_int(query, "upper", &u);
+        int has_l  = query_get_int(query, "lower", &l);
+        int has_s  = query_get_int(query, "single", &s);
+        int has_mc = query_get_int(query, "mood_color", &mc);
+        int has_b  = query_get_int(query, "bright", &b);
+        if (query_get_int(query, "color_mode", &cm))       st->color_mode      = (cm == 0) ? 0 : 1;
+        if (query_get_int(query, "dual_color_mode", &dcm)) st->dual_color_mode = (dcm == 0) ? 0 : 1;
+        if (query_get_int(query, "drive_link", &dl))       st->drive_link      = dl ? 1 : 0;
+        if (query_get_int(query, "speed_link", &sl))       st->oem_speed_link  = sl ? 1 : 0;
+        if (query_get_int(query, "busy", &busy))           st->setup_busy      = busy ? 1 : 0;
+
+        if ((!st->orig_captured || st->mode == MODE_OFF) && (has_u || has_s || has_mc)) {
+            st->orig_upper      = (has_u && u >= 0 && u < 64) ? u : ((has_s && s >= 0 && s < 64) ? s : 6);
+            st->orig_lower      = (has_l && l >= 0 && l < 64) ? l : st->orig_upper;
+            st->orig_single     = (has_s && s >= 0 && s < 64) ? s : st->orig_upper;
+            st->orig_mood_color = (has_mc && mc >= 0 && mc < 32) ? mc : st->orig_mood_color;
+            if (has_b && b >= 1 && b <= 10) {
+                st->orig_bright = b;
+            } else if (st->orig_bright < 1 || st->orig_bright > 10) {
+                st->orig_bright = (st->bcm_seen && st->bcm_bright >= 1 && st->bcm_bright <= 10) ? st->bcm_bright : 7;
             }
+            st->orig_captured = 1;
+        } else if (st->orig_captured && !st->bright_sync && has_b && b >= 1 && b <= 10 && st->active_alert && strcmp(st->active_alert, "none") == 0) {
+            /* Keep orig_bright synced if user adjusts brightness manually while bright_sync is off */
+            st->orig_bright = b;
+        }
+        /* When AppSetup connects (or reconnects after restart), force initial sync so BCM matches */
+        if (!was_seen && st->mode != MODE_OFF) {
+            st->pending_force    = 1;
+            st->last_upper_tx_ms = 0;
+            st->last_lower_tx_ms = 0;
+            evaluate_lighting(st, t_ms);
         }
         send_http(cfd, 200, "application/json", "{\"ok\":true}\n", 12);
     } else if (strcmp(target, "/mode") == 0) {
         char val[32];
         if (query_get_str(query, "profile", val, sizeof(val))) {
-            if (strcmp(val, "safe") == 0) apply_profile(st, PROFILE_SAFE);
+            if (strcmp(val, "safe") == 0)          apply_profile(st, PROFILE_SAFE);
             else if (strcmp(val, "balanced") == 0) apply_profile(st, PROFILE_BALANCED);
-            else if (strcmp(val, "pulse") == 0) apply_profile(st, PROFILE_PULSE);
+            else if (strcmp(val, "pulse") == 0)    apply_profile(st, PROFILE_PULSE);
         }
         int ival = 0;
         if (query_get_int(query, "min_ms", &ival) && ival >= 250 && ival <= 30000) {
             st->min_interval_ms = (uint64_t)ival;
         }
         if (query_get_int(query, "bright_sync", &ival)) {
-            st->bright_sync = ival ? 1 : 0;
+            st->bright_sync      = ival ? 1 : 0;
             st->cmd_apply_bright = st->bright_sync;
         }
-        if (query_get_int(query, "auto_charge", &ival))   st->auto_charge = ival ? 1 : 0;
+        if (query_get_int(query, "auto_charge", &ival))   st->auto_charge   = ival ? 1 : 0;
         if (query_get_int(query, "regen_overlay", &ival)) st->regen_overlay = ival ? 1 : 0;
-        if (query_get_int(query, "alert_turn", &ival))    st->alert_turn = ival ? 1 : 0;
-        if (query_get_int(query, "alert_bsm", &ival))     st->alert_bsm = ival ? 1 : 0;
-        if (query_get_int(query, "alert_door", &ival))    st->alert_door = ival ? 1 : 0;
+        if (query_get_int(query, "alert_turn", &ival))    st->alert_turn    = ival ? 1 : 0;
+        if (query_get_int(query, "alert_bsm", &ival))     st->alert_bsm     = ival ? 1 : 0;
+        if (query_get_int(query, "alert_door", &ival))    st->alert_door    = ival ? 1 : 0;
         if (query_get_int(query, "min_bright", &ival) && ival >= 1 && ival <= 10) st->min_bright = ival;
         if (query_get_int(query, "max_bright", &ival) && ival >= 1 && ival <= 10) st->max_bright = ival;
+        if (query_get_int(query, "fix_oem", &ival) && ival) {
+            st->fix_oem_seq++;
+            st->drive_link     = 0;
+            st->oem_speed_link = 0;
+            st->bcm_drive_link = 0;
+            st->bcm_speed_sync = 0;
+            st->pending_force  = 1;
+        }
         if (query_get_str(query, "lang", val, sizeof(val))) {
             snprintf(st->lang, sizeof(st->lang), "%s", (strcmp(val, "en") == 0) ? "en" : "it");
         }
@@ -1425,22 +1691,27 @@ static void handle_http_client(int cfd, app_state_t *st, uint64_t t_ms) {
             st->sim_bsm_until_ms  = 0;
             st->sim_door_until_ms = 0;
             st->sim_turn_until_ms = 0;
+            st->cur_speed_band    = -1;
+            st->cur_power_band    = -1;
+            st->pending_force     = 1;
             st->last_upper_tx_ms  = 0;
             st->last_lower_tx_ms  = 0;
         } else {
             if (query_get_str(query, "speed", sbuf, sizeof(sbuf))) {
-                st->sim_speed_kmh         = (float)atof(sbuf);
-                st->sim_speed_active      = 1;
-                st->sim_charge_active     = 0;
-                st->sim_power_active      = 0;
-                st->last_sent_speed       = -999.0f;
-                st->last_sent_lower_speed = -999.0f;
-                st->last_upper_tx_ms      = 0;
-                st->last_lower_tx_ms      = 0;
+                st->sim_speed_kmh     = (float)atof(sbuf);
+                st->sim_speed_active  = 1;
+                st->sim_charge_active = 0;
+                st->sim_power_active  = 0;
+                st->cur_speed_band    = -1;
+                st->pending_force     = 1;
+                st->last_upper_tx_ms  = 0;
+                st->last_lower_tx_ms  = 0;
             }
             if (query_get_int(query, "charging", &ival)) {
                 st->sim_charge_active = ival ? 1 : 0;
                 st->sim_dc            = 1;
+                st->pending_force     = 1;
+                st->last_upper_tx_ms  = 0;
             }
             if (query_get_str(query, "soc", sbuf, sizeof(sbuf))) {
                 st->sim_soc = (float)atof(sbuf);
@@ -1449,6 +1720,10 @@ static void handle_http_client(int cfd, app_state_t *st, uint64_t t_ms) {
                 st->sim_power_kw      = ival;
                 st->sim_power_active  = 1;
                 st->sim_charge_active = 0;
+                st->cur_power_band    = -1;
+                st->pending_force     = 1;
+                st->last_upper_tx_ms  = 0;
+                st->last_lower_tx_ms  = 0;
             }
             if (query_get_int(query, "bsm", &ival) && ival)  st->sim_bsm_until_ms  = t_ms + SIM_ALERT_HOLD_MS;
             if (query_get_int(query, "door", &ival) && ival) st->sim_door_until_ms = t_ms + SIM_ALERT_HOLD_MS;
@@ -1461,9 +1736,9 @@ static void handle_http_client(int cfd, app_state_t *st, uint64_t t_ms) {
             (unsigned long long)st->cmd_seq);
         send_http(cfd, 200, "application/json", body, (size_t)len);
     } else if (strcmp(target, "/status") == 0) {
-        const rgb8_t *lut = active_lut(st->cmd_is_dual ? 1 : st->color_mode);
-        int ui = (st->cmd_upper >= 0 && st->cmd_upper < 64) ? st->cmd_upper : 8;
-        int li = (st->cmd_lower >= 0 && st->cmd_lower < 64) ? st->cmd_lower : 15;
+        const rgb8_t *lut = active_lut(st->cmd_is_dual ? st->dual_color_mode : st->color_mode);
+        int ui = (st->cmd_upper >= 0 && st->cmd_upper < 64) ? st->cmd_upper : 6;
+        int li = (st->cmd_lower >= 0 && st->cmd_lower < 64) ? st->cmd_lower : 12;
         char uhex[10], lhex[10];
         snprintf(uhex, sizeof(uhex), "#%02x%02x%02x", lut[ui].r, lut[ui].g, lut[ui].b);
         snprintf(lhex, sizeof(lhex), "#%02x%02x%02x", lut[li].r, lut[li].g, lut[li].b);
@@ -1472,7 +1747,7 @@ static void handle_http_client(int cfd, app_state_t *st, uint64_t t_ms) {
         int out_chg   = st->sim_charge_active ? 1 : st->ev_charging;
         int out_dc    = st->sim_charge_active ? st->sim_dc : st->ev_dc_charging;
         int out_p_ok  = st->sim_power_active ? 1 : st->ev_power_valid;
-        int out_p_kw  = st->sim_power_active ? st->sim_power_kw : st->ev_power_kw;
+        int out_p_kw  = st->sim_power_active ? st->sim_power_kw : (int)lroundf(st->ev_power_ema_kw);
 
         int len = snprintf(body, sizeof(body),
             "{\n"
@@ -1489,6 +1764,7 @@ static void handle_http_client(int cfd, app_state_t *st, uint64_t t_ms) {
             "  \"alert_bsm\": %s,\n"
             "  \"alert_door\": %s,\n"
             "  \"speed_kmh\": %.1f,\n"
+            "  \"speed_band\": %d,\n"
             "  \"speed_source\": \"%s\",\n"
             "  \"can_speed_kmh\": %.1f,\n"
             "  \"can_speed_bus\": \"%s\",\n"
@@ -1519,11 +1795,14 @@ static void handle_http_client(int cfd, app_state_t *st, uint64_t t_ms) {
             "  \"brightness\": %d,\n"
             "  \"cmd_seq\": %llu,\n"
             "  \"bridge_connected\": %s,\n"
+            "  \"setup_busy\": %s,\n"
             "  \"orig_captured\": %s,\n"
+            "  \"orig_mood_color\": %d,\n"
             "  \"orig_upper\": %d,\n"
             "  \"orig_lower\": %d,\n"
             "  \"orig_bright\": %d,\n"
             "  \"drive_link\": %s,\n"
+            "  \"oem_speed_link\": %s,\n"
             "  \"bcm_seen\": %s,\n"
             "  \"bcm_bright\": %d,\n"
             "  \"tx_count_upper\": %llu,\n"
@@ -1534,7 +1813,7 @@ static void handle_http_client(int cfd, app_state_t *st, uint64_t t_ms) {
             "  \"tx_rate_limited\": %llu\n"
             "}\n",
             st->lang, mode_name(st->mode), profile_name(st->profile), st->color_mode,
-            (st->min_interval_ms >= 1000) ? "true" : "false",
+            (st->min_interval_ms >= 900) ? "true" : "false",
             (unsigned long long)st->min_interval_ms,
             st->bright_sync ? "true" : "false",
             st->auto_charge ? "true" : "false",
@@ -1542,7 +1821,8 @@ static void handle_http_client(int cfd, app_state_t *st, uint64_t t_ms) {
             st->alert_turn ? "true" : "false",
             st->alert_bsm ? "true" : "false",
             st->alert_door ? "true" : "false",
-            st->speed_kmh, st->speed_source ? st->speed_source : "none",
+            st->speed_kmh, st->cur_speed_band,
+            st->speed_source ? st->speed_source : "none",
             st->can_speed_ms > 0 ? st->can_speed_kmh : -1.0f,
             st->can_speed_bus ? st->can_speed_bus : "none",
             st->dbus_speed_ms > 0 ? st->dbus_speed_kmh : -1.0f,
@@ -1565,9 +1845,12 @@ static void handle_http_client(int cfd, app_state_t *st, uint64_t t_ms) {
             ui, uhex, li, lhex, st->cmd_bright,
             (unsigned long long)st->cmd_seq,
             bridge_ok ? "true" : "false",
+            st->setup_busy ? "true" : "false",
             st->orig_captured ? "true" : "false",
+            st->orig_mood_color,
             st->orig_upper, st->orig_lower, st->orig_bright,
             st->drive_link ? "true" : "false",
+            st->oem_speed_link ? "true" : "false",
             st->bcm_seen ? "true" : "false", st->bcm_bright,
             (unsigned long long)st->tx_count_upper,
             (unsigned long long)st->tx_count_lower,
@@ -1607,11 +1890,54 @@ static int open_http_server(const char *bind_ip, int port) {
     return fd;
 }
 
+/* Zero-dependency HTTP client for CLI queries & luce-stop.sh (works without curl/wget) */
+static int send_local_http_get(const char *ip, int port, const char *path, int print_body) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return 1;
+    struct timeval tv;
+    tv.tv_sec  = 2;
+    tv.tv_usec = 0;
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port   = htons((uint16_t)port);
+    if (inet_pton(AF_INET, ip, &addr.sin_addr) != 1) {
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    }
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return 1;
+    }
+    char req[640];
+    int rlen = snprintf(req, sizeof(req), "GET %s HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n",
+                        (path && path[0]) ? path : "/status");
+    if (rlen > 0) (void)write(fd, req, (size_t)rlen);
+
+    char resp[4096];
+    size_t tot = 0;
+    ssize_t n;
+    while (tot + 1 < sizeof(resp) && (n = read(fd, resp + tot, sizeof(resp) - 1 - tot)) > 0) {
+        tot += (size_t)n;
+    }
+    resp[tot] = '\0';
+    close(fd);
+
+    if (print_body) {
+        const char *body = strstr(resp, "\r\n\r\n");
+        fputs(body ? (body + 4) : resp, stdout);
+        fflush(stdout);
+    }
+    return (tot > 0) ? 0 : 1;
+}
+
 static void usage(const char *argv0) {
     fprintf(stderr,
         "Usage: %s [options]\n"
         "  --mode <off|speed|music|dual|charge|regen>  Initial mode (default: dual)\n"
-        "  --profile <safe|balanced|pulse>             BCM EEPROM wear profile (default: safe)\n"
+        "  --profile <safe|balanced|pulse>             BCM EEPROM wear profile (default: balanced)\n"
         "  --bright-sync <0|1>                         Modulate brightness too (default: 0)\n"
         "  --color-mode <0|1>                          Wheel LUT: 1=IONIQ 6 New HMC (default), 0=Legacy\n"
         "  --port <port>                               HTTP control/bridge port (default: 8790)\n"
@@ -1619,7 +1945,9 @@ static void usage(const char *argv0) {
         "  --can <ifname>                              Primary SocketCAN iface (default: can0)\n"
         "  --can1 <ifname>                             Optional I-CAN iface for hazard (default: can1)\n"
         "  --settings <path>                           Persistent settings file (default: /rw_data/luce/settings.conf)\n"
-        "  --shm <path>                                PCM tap SHM path (default: %s)\n",
+        "  --shm <path>                                PCM tap SHM path (default: %s)\n"
+        "  --get <path>                                Query running daemon HTTP path and print body\n"
+        "  --send-off                                  Send /mode?set=off to running daemon and exit\n",
         argv0, AMBIENT_SHM_PATH);
 }
 
@@ -1630,37 +1958,43 @@ int main(int argc, char **argv) {
     st.settings_path    = "/rw_data/luce/settings.conf";
     st.mode             = MODE_DUAL;
     st.color_mode       = 1;
+    st.dual_color_mode  = 1;
     st.bright_sync      = 0;
     st.auto_charge      = 1;
-    st.regen_overlay    = 1;
+    st.regen_overlay    = 0;     /* Default OFF so gentle i-Pedal decel doesn't hijack Speed/Dual */
     st.alert_turn       = 1;
     st.alert_bsm        = 1;
     st.alert_door       = 1;
     st.min_bright       = 3;
     st.max_bright       = 10;
-    st.speed_source          = "none";
-    st.can_speed_bus         = "none";
-    st.active_alert          = "none";
-    st.ev_soc                = -1.0f;
-    st.cmd_is_dual           = 1;
-    st.cmd_upper             = 8;
-    st.cmd_lower             = 15;
-    st.cmd_bright            = 6;
-    st.last_sent_upper       = -1;
-    st.last_sent_lower       = -1;
-    st.last_sent_bright      = -1;
-    st.last_sent_speed       = -999.0f;
-    st.last_sent_lower_speed = -999.0f;
+    st.cur_speed_band   = -1;
+    st.cur_power_band   = -1;
+    st.speed_source     = "none";
+    st.can_speed_bus    = "none";
+    st.active_alert     = "none";
+    st.ev_soc           = -1.0f;
+    st.orig_mood_color  = -1;
+    st.cmd_is_dual      = 1;
+    st.cmd_upper        = 6;
+    st.cmd_lower        = 12;
+    st.cmd_bright       = 7;
+    st.last_sent_upper  = -1;
+    st.last_sent_lower  = -1;
+    st.last_sent_bright = -1;
+    st.pending_force    = 1;
     st.agc_peak         = 0.10f;
-    apply_profile(&st, PROFILE_SAFE);
+    st.bass_share_ema   = 0.34f;
+    st.high_share_ema   = 0.25f;
+    apply_profile(&st, PROFILE_BALANCED);
 
-    int port = DEFAULT_PORT;
+    int port             = DEFAULT_PORT;
+    int do_send_off      = 0;
+    const char *get_path = NULL;
     const char *bind_ip  = "127.0.0.1";
     const char *can_if   = "can0";
     const char *can1_if  = "can1";
     const char *shm_path = AMBIENT_SHM_PATH;
 
-    /* Load persisted settings first, then let explicit CLI flags override */
     for (int i = 1; i < argc - 1; i++) {
         if (strcmp(argv[i], "--settings") == 0) {
             st.settings_path = argv[i + 1];
@@ -1686,6 +2020,7 @@ int main(int argc, char **argv) {
             st.bright_sync = atoi(argv[++i]) ? 1 : 0;
         } else if (strcmp(argv[i], "--color-mode") == 0 && i + 1 < argc) {
             st.color_mode = atoi(argv[++i]) ? 1 : 0;
+            st.dual_color_mode = st.color_mode;
         } else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
             port = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--bind") == 0 && i + 1 < argc) {
@@ -1698,10 +2033,21 @@ int main(int argc, char **argv) {
             st.settings_path = argv[++i];
         } else if (strcmp(argv[i], "--shm") == 0 && i + 1 < argc) {
             shm_path = argv[++i];
+        } else if (strcmp(argv[i], "--get") == 0 && i + 1 < argc) {
+            get_path = argv[++i];
+        } else if (strcmp(argv[i], "--send-off") == 0) {
+            do_send_off = 1;
         } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             usage(argv[0]);
             return 0;
         }
+    }
+
+    if (do_send_off) {
+        return send_local_http_get(bind_ip, port, "/mode?set=off", 0);
+    }
+    if (get_path) {
+        return send_local_http_get(bind_ip, port, get_path, 1);
     }
 
     signal(SIGINT, on_signal);
@@ -1724,7 +2070,7 @@ int main(int argc, char **argv) {
 #endif
 
     fprintf(stderr,
-        "luced: started on %s:%d mode=%s profile=%s (%llums) shm=%s can0=%s can1=%s can2=%s dbus=%s\n",
+        "luced v0.3: started on %s:%d mode=%s profile=%s (%llums) shm=%s can0=%s can1=%s can2=%s dbus=%s\n",
         bind_ip, port, mode_name(st.mode), profile_name(st.profile),
         (unsigned long long)st.min_interval_ms,
         st.shm ? "ok" : "none",
@@ -1740,6 +2086,7 @@ int main(int argc, char **argv) {
     fflush(stderr);
 
     uint64_t last_can_retry_ms = 0;
+    uint64_t next_tick_ms      = now_ms();
 
     while (!g_stop) {
         uint64_t loop_ms = now_ms();
@@ -1770,17 +2117,13 @@ int main(int argc, char **argv) {
             pfds[nfds].fd = can2_fd; pfds[nfds].events = POLLIN; nfds++;
         }
 
-        int rc = poll(pfds, (nfds_t)nfds, TICK_MS);
+        int wait_ms = (loop_ms < next_tick_ms) ? (int)(next_tick_ms - loop_ms) : 0;
+        if (wait_ms > TICK_MS) wait_ms = TICK_MS;
+
+        int rc = poll(pfds, (nfds_t)nfds, wait_ms);
         uint64_t t_ms = now_ms();
 
         if (rc > 0) {
-            if (pfds[0].revents & POLLIN) {
-                for (;;) {
-                    int cfd = accept(http_fd, NULL, NULL);
-                    if (cfd < 0) break;
-                    handle_http_client(cfd, &st, t_ms);
-                }
-            }
             if (can0_idx >= 0 && (pfds[can0_idx].revents & POLLIN)) {
                 poll_can_frames(can0_fd, 0, &st, t_ms);
             }
@@ -1790,13 +2133,24 @@ int main(int argc, char **argv) {
             if (can2_idx >= 0 && (pfds[can2_idx].revents & POLLIN)) {
                 poll_can_frames(can2_fd, 2, &st, t_ms);
             }
+            if (pfds[0].revents & POLLIN) {
+                for (;;) {
+                    int cfd = accept(http_fd, NULL, NULL);
+                    if (cfd < 0) break;
+                    handle_http_client(cfd, &st, t_ms);
+                }
+            }
         }
 
+        /* Run D-Bus, Audio DSP, and Lighting Evaluation strictly on the 40 Hz (25 ms) clock */
+        if (t_ms >= next_tick_ms) {
+            next_tick_ms = t_ms + TICK_MS;
 #ifndef NO_DBUS
-        poll_dbus_signals(&dbus_conn, &st, t_ms);
+            poll_dbus_signals(&dbus_conn, &st, t_ms);
 #endif
-        process_audio_dsp(&st, t_ms);
-        evaluate_lighting(&st, t_ms);
+            process_audio_dsp(&st, t_ms);
+            evaluate_lighting(&st, t_ms);
+        }
     }
 
     close(http_fd);

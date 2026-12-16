@@ -4,7 +4,7 @@
 
 **Real-time speed, music, EV charging, regen & safety ambient lighting — plus a native 1920×720 touchscreen app — for rooted Hyundai IONIQ 6 Linux Gen5W_L head units**
 
-[![Status](https://img.shields.io/badge/status-VM%20verified%20(v0.2)-2ea44f?style=flat-square)](#vm-verification)
+[![Status](https://img.shields.io/badge/status-real--car%20%26%20VM%20verified%20(v0.3)-2ea44f?style=flat-square)](#vm-verification)
 [![Target](https://img.shields.io/badge/Gen5W__L-260128%20(IONIQ%206)-0969da?style=flat-square)](#how-it-works)
 [![Language](https://img.shields.io/badge/C11%20%2B%20QML-114%20KB%20%2B%2028%20KB%20ALSA%20tap-2ea44f?style=flat-square)](#quick-start)
 [![Install](https://img.shields.io/badge/install-zero%20rootfs%20edits%20%2F%20reversible-6f42c1?style=flat-square)](#installation--usage)

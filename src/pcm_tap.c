@@ -7,8 +7,11 @@
  *
  * Real-time safety guarantees:
  *  - Zero mutexes, zero heap allocations, zero blocking I/O in transfer().
+ *  - Unique per-stream owner token prevents two streams inside one PID
+ *    (e.g. CarPlay main + alt audio in AppProjection) from colliding in one slot.
+ *  - Automatic throttled slot re-claim when an app resumes playback after a long
+ *    pause whose slot was recycled by another audio source.
  *  - If /dev/shm is unavailable, audio playback still succeeds transparently.
- *  - Compatible with both snd_pcm_writei and snd_pcm_mmap_writei (CarPlay).
  */
 
 #define _GNU_SOURCE
@@ -27,12 +30,16 @@
 #include "alsa_extplug_min.h"
 #include "ambient_shm.h"
 
+static _Atomic uint32_t g_stream_seq = 1;
+
 typedef struct {
     snd_pcm_extplug_t ext;
     ambient_shm_t *shm;
     ambient_slot_t *slot;
     int slot_idx;
     uint32_t pid;
+    uint32_t owner_token;
+    uint32_t reclaim_tick;
 } tap_priv_t;
 
 static inline uint64_t monotonic_ns(void) {
@@ -73,7 +80,6 @@ static ambient_shm_t *tap_map_shm(void) {
     ambient_shm_t *shm = (ambient_shm_t *)mem;
     if (shm->magic != AMBIENT_SHM_MAGIC || shm->version != AMBIENT_SHM_VERSION ||
         shm->max_slots != AMBIENT_MAX_SLOTS || shm->ring_frames != AMBIENT_RING_FRAMES) {
-        /* First-time init (safe even under benign race on static header fields) */
         shm->version = AMBIENT_SHM_VERSION;
         shm->max_slots = AMBIENT_MAX_SLOTS;
         shm->ring_frames = AMBIENT_RING_FRAMES;
@@ -83,8 +89,9 @@ static ambient_shm_t *tap_map_shm(void) {
     return shm;
 }
 
-static ambient_slot_t *tap_claim_slot(ambient_shm_t *shm, uint32_t my_pid, int *out_idx) {
-    if (!shm) {
+static ambient_slot_t *tap_claim_slot(ambient_shm_t *shm, uint32_t owner_token,
+                                      uint32_t real_pid, int *out_idx) {
+    if (!shm || owner_token == 0) {
         return NULL;
     }
     uint64_t now = monotonic_ns();
@@ -92,7 +99,8 @@ static ambient_slot_t *tap_claim_slot(ambient_shm_t *shm, uint32_t my_pid, int *
     /* Pass 1: claim an empty slot */
     for (int i = 0; i < AMBIENT_MAX_SLOTS; i++) {
         uint32_t expected = 0;
-        if (atomic_compare_exchange_strong(&shm->slots[i].owner_pid, &expected, my_pid)) {
+        if (atomic_compare_exchange_strong(&shm->slots[i].owner_pid, &expected, owner_token)) {
+            shm->slots[i].reserved[0] = real_pid;
             atomic_fetch_add(&shm->slots[i].generation, 1);
             atomic_store_explicit(&shm->slots[i].last_write_ns, now, memory_order_relaxed);
             shm->slots[i].sample_rate = 48000;
@@ -102,17 +110,23 @@ static ambient_slot_t *tap_claim_slot(ambient_shm_t *shm, uint32_t my_pid, int *
         }
     }
 
-    /* Pass 2: reclaim a dead or stale (>2s silent) slot */
+    /* Pass 2: reclaim a dead-PID or stale (>2s silent) slot */
     for (int i = 0; i < AMBIENT_MAX_SLOTS; i++) {
         uint32_t cur = atomic_load(&shm->slots[i].owner_pid);
-        if (cur == 0) {
+        if (cur == 0 || cur == owner_token) {
             continue;
         }
         uint64_t last = atomic_load_explicit(&shm->slots[i].last_write_ns, memory_order_relaxed);
-        int dead = (cur != my_pid) && (kill((pid_t)cur, 0) != 0 && errno == ESRCH);
+        uint32_t slot_pid = shm->slots[i].reserved[0];
+        if (slot_pid == 0) {
+            slot_pid = (cur >> 8) ? (cur >> 8) : cur;
+        }
+        int dead = (slot_pid != real_pid) && (slot_pid > 1) &&
+                   (kill((pid_t)slot_pid, 0) != 0 && errno == ESRCH);
         int stale = (now > last) && ((now - last) > 2000000000ULL);
         if (dead || stale) {
-            if (atomic_compare_exchange_strong(&shm->slots[i].owner_pid, &cur, my_pid)) {
+            if (atomic_compare_exchange_strong(&shm->slots[i].owner_pid, &cur, owner_token)) {
+                shm->slots[i].reserved[0] = real_pid;
                 atomic_fetch_add(&shm->slots[i].generation, 1);
                 atomic_store_explicit(&shm->slots[i].last_write_ns, now, memory_order_relaxed);
                 shm->slots[i].sample_rate = 48000;
@@ -137,15 +151,24 @@ static snd_pcm_sframes_t tap_transfer(
                        ext->channels, size, ext->format);
 
     tap_priv_t *tap = (tap_priv_t *)ext;
-    ambient_slot_t *slot = tap->slot;
-    if (!slot || size == 0 || ext->format != SND_PCM_FORMAT_S16_LE || ext->channels == 0) {
+    if (!tap->shm || size == 0 || ext->format != SND_PCM_FORMAT_S16_LE || ext->channels == 0) {
         return (snd_pcm_sframes_t)size;
     }
 
-    /* Verify we still own this slot (in case reclaimed after long pause) */
-    uint32_t owner = atomic_load_explicit(&slot->owner_pid, memory_order_relaxed);
-    if (owner != tap->pid) {
-        return (snd_pcm_sframes_t)size;
+    ambient_slot_t *slot = tap->slot;
+    if (!slot || atomic_load_explicit(&slot->owner_pid, memory_order_relaxed) != tap->owner_token) {
+        /* Throttled re-claim so resuming a paused source (BT/CarPlay/Media) seamlessly re-attaches */
+        tap->slot = NULL;
+        if (((tap->reclaim_tick++) & 0x3Fu) != 0u) {
+            return (snd_pcm_sframes_t)size;
+        }
+        slot = tap_claim_slot(tap->shm, tap->owner_token, tap->pid, &tap->slot_idx);
+        if (!slot) {
+            return (snd_pcm_sframes_t)size;
+        }
+        slot->sample_rate = ext->rate ? ext->rate : 48000;
+        slot->channels = ext->channels ? ext->channels : 2;
+        tap->slot = slot;
     }
 
     uint64_t pos = atomic_load_explicit(&slot->write_frames, memory_order_relaxed);
@@ -196,7 +219,7 @@ static snd_pcm_sframes_t tap_transfer(
 static int tap_hw_params(snd_pcm_extplug_t *ext, snd_pcm_hw_params_t *params) {
     (void)params;
     tap_priv_t *tap = (tap_priv_t *)ext;
-    if (tap->slot && atomic_load_explicit(&tap->slot->owner_pid, memory_order_relaxed) == tap->pid) {
+    if (tap->slot && atomic_load_explicit(&tap->slot->owner_pid, memory_order_relaxed) == tap->owner_token) {
         tap->slot->sample_rate = ext->rate ? ext->rate : 48000;
         tap->slot->channels = ext->channels ? ext->channels : 2;
     }
@@ -205,10 +228,10 @@ static int tap_hw_params(snd_pcm_extplug_t *ext, snd_pcm_hw_params_t *params) {
 
 static int tap_init(snd_pcm_extplug_t *ext) {
     tap_priv_t *tap = (tap_priv_t *)ext;
-    if (tap->shm && (!tap->slot || atomic_load(&tap->slot->owner_pid) != tap->pid)) {
-        tap->slot = tap_claim_slot(tap->shm, tap->pid, &tap->slot_idx);
+    if (tap->shm && (!tap->slot || atomic_load(&tap->slot->owner_pid) != tap->owner_token)) {
+        tap->slot = tap_claim_slot(tap->shm, tap->owner_token, tap->pid, &tap->slot_idx);
     }
-    if (tap->slot && atomic_load(&tap->slot->owner_pid) == tap->pid) {
+    if (tap->slot && atomic_load(&tap->slot->owner_pid) == tap->owner_token) {
         tap->slot->sample_rate = ext->rate ? ext->rate : 48000;
         tap->slot->channels = ext->channels ? ext->channels : 2;
         atomic_store_explicit(&tap->slot->last_write_ns, monotonic_ns(), memory_order_relaxed);
@@ -219,7 +242,7 @@ static int tap_init(snd_pcm_extplug_t *ext) {
 static int tap_close(snd_pcm_extplug_t *ext) {
     tap_priv_t *tap = (tap_priv_t *)ext;
     if (tap->slot) {
-        uint32_t expected = tap->pid;
+        uint32_t expected = tap->owner_token;
         (void)atomic_compare_exchange_strong(&tap->slot->owner_pid, &expected, 0);
         tap->slot = NULL;
     }
@@ -280,11 +303,17 @@ int _snd_pcm_tap_open(snd_pcm_t **pcmp, const char *name,
         return -ENOMEM;
     }
 
+    uint32_t pid = (uint32_t)getpid();
+    uint32_t seq = atomic_fetch_add(&g_stream_seq, 1u) & 0xFFu;
+    uint32_t tok = (pid << 8) | seq;
+    if (tok == 0) tok = 1;
+
     tap->ext.version      = SND_PCM_EXTPLUG_VERSION;
     tap->ext.name         = "Gen5W Ambient PCM Tap";
     tap->ext.callback     = &tap_callback;
     tap->ext.private_data = tap;
-    tap->pid              = (uint32_t)getpid();
+    tap->pid              = pid;
+    tap->owner_token      = tok;
     tap->slot_idx         = -1;
 
     int err = snd_pcm_extplug_create(&tap->ext, name, root, sconf, stream, mode);
@@ -304,7 +333,7 @@ int _snd_pcm_tap_open(snd_pcm_t **pcmp, const char *name,
     /* Attach shared memory (best-effort; never breaks audio playback) */
     tap->shm = tap_map_shm();
     if (tap->shm) {
-        tap->slot = tap_claim_slot(tap->shm, tap->pid, &tap->slot_idx);
+        tap->slot = tap_claim_slot(tap->shm, tap->owner_token, tap->pid, &tap->slot_idx);
     }
 
     *pcmp = tap->ext.pcm;
