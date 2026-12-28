@@ -27,7 +27,7 @@ for asset in HomeTiles.sh HomeTiles.awk HomeLayout.js HomeLuce.js HomeTilePage.q
     chmod 0644 "$REL/ui/$asset"
 done
 cp "$ROOT/ui/LuceApp.qml"                     "$REL/ui/LuceApp.qml"
-cp "$ROOT/ui/icon_luce.png"                   "$REL/ui/icon_luce.png"
+cp "$ROOT/ui"/icon_luce*.png "$REL/ui/"
 cp "$ROOT/ui/cabin_bg.png"                    "$REL/ui/cabin_bg.png"
 cp "$ROOT/ui/cabin_mask_upper.png"            "$REL/ui/cabin_mask_upper.png"
 cp "$ROOT/ui/cabin_mask_lower.png"            "$REL/ui/cabin_mask_lower.png"
@@ -35,7 +35,7 @@ cp "$ROOT/ui/cabin_mask_lower.png"            "$REL/ui/cabin_mask_lower.png"
 chmod 0755 "$REL/luced" "$REL/libasound_module_pcm_tap.so" \
            "$REL/patch_home_qml.sh" "$REL/luce-start.sh" "$REL/luce-stop.sh"
 chmod 0644 "$REL/luce_bridge.snippet.qml" "$REL/systemd/luce.service" \
-           "$REL/ui/LuceApp.qml" "$REL/ui/icon_luce.png" \
+           "$REL/ui/LuceApp.qml" "$REL/ui"/icon_luce*.png \
            "$REL/ui/cabin_bg.png" "$REL/ui/cabin_mask_upper.png" "$REL/ui/cabin_mask_lower.png"
 
 (
@@ -43,12 +43,12 @@ chmod 0644 "$REL/luce_bridge.snippet.qml" "$REL/systemd/luce.service" \
     if command -v sha256sum >/dev/null 2>&1; then
         sha256sum luced libasound_module_pcm_tap.so luce_bridge.snippet.qml \
                   patch_home_qml.sh luce-start.sh luce-stop.sh \
-                  systemd/luce.service ui/Home* ui/LuceApp.qml ui/icon_luce.png \
+                  systemd/luce.service ui/Home* ui/LuceApp.qml ui/icon_luce*.png \
                   ui/cabin_bg.png ui/cabin_mask_upper.png ui/cabin_mask_lower.png > SHA256SUMS
     else
         shasum -a 256 luced libasound_module_pcm_tap.so luce_bridge.snippet.qml \
                       patch_home_qml.sh luce-start.sh luce-stop.sh \
-                      systemd/luce.service ui/Home* ui/LuceApp.qml ui/icon_luce.png \
+                      systemd/luce.service ui/Home* ui/LuceApp.qml ui/icon_luce*.png \
                       ui/cabin_bg.png ui/cabin_mask_upper.png ui/cabin_mask_lower.png > SHA256SUMS
     fi
 )

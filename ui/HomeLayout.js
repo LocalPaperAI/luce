@@ -52,7 +52,7 @@ function snapshot(a) {
     return {itemID:a.itemID, label:a.label, visible:!!a.visible, visibleForEdit:!!a.visibleForEdit,
             tonedown:!!a.tonedown, isAVSelected:!!a.isAVSelected, isdummy:false,
             iconN:a.iconN || "", iconP:a.iconP || "", iconF:a.iconF || "", iconD:a.iconD || "",
-            localIcon:a.localIcon || "", pos:a.pos || 0}
+            localIcon:a.localIcon || "", nightIcon:a.nightIcon || "", pos:a.pos || 0}
 }
 
 // Share the most recent order between the grid and editor in this QML engine.

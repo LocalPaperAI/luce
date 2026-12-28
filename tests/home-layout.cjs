@@ -99,3 +99,18 @@ test('luce has one stable tile in Home and the editor', () => {
         assert.ok(rows[0].localIcon.endsWith('/icon_luce.png'))
     }
 })
+
+test('Home and the editor use the same theme and Kia night variant', () => {
+    const themes = [
+        [['-gui:1'], '_new2'],
+        [['-gui:2'], '_genesis'],
+        [['-gui:1', '-by:1'], '_kia'],
+        [['-gui:3', '-by:1'], '_kia_day']
+    ]
+    for (const [args, suffix] of themes) {
+        const row = provider.rows({}, args)[0]
+        assert.ok(row.localIcon.endsWith('icon_luce' + suffix + '.png'))
+        assert.equal(provider.rows(null, args)[0].localIcon, row.localIcon)
+        assert.equal(layout.snapshot(row).nightIcon.endsWith('_kia_night.png'), suffix === '_kia_day')
+    }
+})

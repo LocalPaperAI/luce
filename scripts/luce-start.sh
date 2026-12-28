@@ -3,16 +3,14 @@
 # Uses tmpfs bind-mounts under /run/luce for:
 #   - /etc/asound.conf (ALSA extplug PCM tap)
 #   - /app/share/AppSetup/qml_eco3.0/main.qml (AppSetup modelUsm bridge)
-#   - /app/share/AppHomeScreen/qml_eco3.0/component/QMenuPageNoDrag.qml (luce Home tile)
-#   - /app/share/AppHomeScreen/qml_eco3.0/HomeScreen/QHMI_HomeScreenMain_Advanced.qml (LuceApp overlay)
+#   - /app/share/AppHomeScreen/qml_*/component/QMenuPageNoDrag.qml (luce Home tile)
+#   - /app/share/AppHomeScreen/qml_*/HomeScreen/QHMI_HomeScreenMain_Advanced.qml (LuceApp overlay)
 # Includes post-boot overlay self-heal so late boot services (e.g. ioniqApp) never hide luce's tile.
 set -eu
 
 BASE="${LUCE_BASE:-/rw_data/luce}"
 RUN="/run/luce"
 MAIN_QML="/app/share/AppSetup/qml_eco3.0/main.qml"
-HOME_MENU_QML="/app/share/AppHomeScreen/qml_eco3.0/component/QMenuPageNoDrag.qml"
-HOME_MAIN_QML="/app/share/AppHomeScreen/qml_eco3.0/HomeScreen/QHMI_HomeScreenMain_Advanced.qml"
 ASOUND_CONF="/etc/asound.conf"
 
 TAP_SO="$BASE/libasound_module_pcm_tap.so"
@@ -69,13 +67,27 @@ ensure_setup_bridge() {
     return 0
 }
 
+# Home may not have started yet. Prepare each installed theme in its own
+# directory so a later theme change cannot reuse another layout's QML.
 ensure_home_overlay() {
+    changed=1
+    for home in /app/share/AppHomeScreen/qml_eco3.0 /app/share/AppHomeScreen/qml_new2.0 /app/share/AppHomeScreen/qml_genesis; do
+        [ -d "$home" ] || continue
+        if mount_home_theme "$home" "$RUN/${home##*/}"; then changed=0; fi
+    done
+    return "$changed"
+}
+
+mount_home_theme() {
+    HOME_MENU_QML="$1/component/QMenuPageNoDrag.qml"
+    HOME_MAIN_QML="$1/HomeScreen/QHMI_HomeScreenMain_Advanced.qml"
+    stage=$2
     if [ ! -x "$PATCH_HOME" ] || [ ! -f "$BASE/ui/LuceApp.qml" ] || [ ! -f "$HOME_MENU_QML" ] || [ ! -f "$HOME_MAIN_QML" ]; then
         return 1
     fi
     smack_open "$BASE/ui"
     smack_open "$BASE/ui/LuceApp.qml"
-    smack_open "$BASE/ui/icon_luce.png"
+    for icon in "$BASE/ui"/icon_luce*.png; do smack_open "$icon"; done
     [ -f "$BASE/ui/cabin_bg.png" ] && smack_open "$BASE/ui/cabin_bg.png"
     [ -f "$BASE/ui/cabin_mask_upper.png" ] && smack_open "$BASE/ui/cabin_mask_upper.png"
     [ -f "$BASE/ui/cabin_mask_lower.png" ] && smack_open "$BASE/ui/cabin_mask_lower.png"
@@ -84,18 +96,20 @@ ensure_home_overlay() {
        grep -q "LUCE_HOME_LOADER_START" "$HOME_MAIN_QML" 2>/dev/null; then
         return 1
     fi
-    if "$PATCH_HOME" "$HOME_MENU_QML" "$RUN/QMenuPageNoDrag.qml.tmp" \
-                     "$HOME_MAIN_QML" "$RUN/QHMI_HomeScreenMain_Advanced.qml.tmp" \
+    mkdir -p "$stage"
+    smack_open "$stage"
+    if "$PATCH_HOME" "$HOME_MENU_QML" "$stage/QMenuPageNoDrag.qml.tmp" \
+                     "$HOME_MAIN_QML" "$stage/QHMI_HomeScreenMain_Advanced.qml.tmp" \
                      "file://$BASE/ui"; then
-        mv -f "$RUN/QMenuPageNoDrag.qml.tmp" "$RUN/QMenuPageNoDrag.qml"
-        mv -f "$RUN/QHMI_HomeScreenMain_Advanced.qml.tmp" "$RUN/QHMI_HomeScreenMain_Advanced.qml"
-        chmod 0644 "$RUN/QMenuPageNoDrag.qml" "$RUN/QHMI_HomeScreenMain_Advanced.qml"
-        smack_open "$RUN/QMenuPageNoDrag.qml"
-        smack_open "$RUN/QHMI_HomeScreenMain_Advanced.qml"
-        mount --bind "$RUN/QMenuPageNoDrag.qml" "$HOME_MENU_QML"
-        mount --bind "$RUN/QHMI_HomeScreenMain_Advanced.qml" "$HOME_MAIN_QML"
+        mv -f "$stage/QMenuPageNoDrag.qml.tmp" "$stage/QMenuPageNoDrag.qml"
+        mv -f "$stage/QHMI_HomeScreenMain_Advanced.qml.tmp" "$stage/QHMI_HomeScreenMain_Advanced.qml"
+        chmod 0644 "$stage/QMenuPageNoDrag.qml" "$stage/QHMI_HomeScreenMain_Advanced.qml"
+        smack_open "$stage/QMenuPageNoDrag.qml"
+        smack_open "$stage/QHMI_HomeScreenMain_Advanced.qml"
+        mount --bind "$stage/QMenuPageNoDrag.qml" "$HOME_MENU_QML"
+        mount --bind "$stage/QHMI_HomeScreenMain_Advanced.qml" "$HOME_MAIN_QML"
         if [ "$BASE" = /rw_data/luce ] && [ -f "$BASE/ui/HomeTiles.sh" ]; then
-            sh "$BASE/ui/HomeTiles.sh" start "${HOME_MAIN_QML%/HomeScreen/*}" ||
+            sh "$BASE/ui/HomeTiles.sh" start "$1" ||
                 echo "luce: keeping original tile on this Home layout" >&2
         fi
         : > "$RUN/mounted_home"

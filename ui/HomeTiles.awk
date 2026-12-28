@@ -84,7 +84,9 @@ function icon(    cond, key, copies) {
     cond = "(typeof localIcon !== \"undefined\" && localIcon !== \"\")"
     if (file != "QMenuItemAllowEmptyComp.qml") {
         key = "property var iconSource: "
-        edit(key, key cond " ? [localIcon,localIcon,localIcon,localIcon] : ")
+        # Bind to Home's live day/night property, including during a drag.
+        edit(key, "property string tileIcon: " cond " ? (nightIcon && AppHomeModel.dayLightSuffix === \"#GUI_NIGHT\" ? nightIcon : localIcon) : \"\"\n    " \
+                  key "tileIcon ? [tileIcon, tileIcon, tileIcon, tileIcon] : ")
     }
     if (file != "QMenuItemAllowEmpty.qml") {
         key = "TranslationsModel.getDefineLocalize(label)"

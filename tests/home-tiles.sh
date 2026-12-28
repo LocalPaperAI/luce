@@ -19,6 +19,24 @@ if [ "$#" -eq 0 ]; then
             awk "$program" "$tmp/labels" > "$tmp/result"
         [ "$(grep -c 'localIcon' "$tmp/result")" -eq "$copies" ]
     done
+    # Exercise the actual delegate binding against both lighting modes.
+    echo 'property var iconSource: []' > "$tmp/icon"
+    TILE_FILE=QMenuItemAllowEmpty.qml awk "$program" "$tmp/icon" > "$tmp/delegate"
+    node - "$tmp/delegate" <<'JS'
+const assert = require('node:assert/strict')
+const source = require('node:fs').readFileSync(process.argv[2], 'utf8')
+const expression = source.match(/property string tileIcon: (.*)/)[1]
+const model = {localIcon: 'day.png', nightIcon: 'night.png', AppHomeModel: {}}
+const icon = () => require('node:vm').runInNewContext(expression, model)
+model.AppHomeModel.dayLightSuffix = '#GUI_DAY'
+assert.equal(icon(), 'day.png')
+model.AppHomeModel.dayLightSuffix = '#GUI_NIGHT'
+assert.equal(icon(), 'night.png')
+model.nightIcon = ''
+assert.equal(icon(), 'day.png')
+delete model.localIcon
+assert.equal(icon(), '')
+JS
     exit 0
 fi
 stock=$1
