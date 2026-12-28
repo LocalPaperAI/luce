@@ -94,6 +94,10 @@ ensure_home_overlay() {
         smack_open "$RUN/QHMI_HomeScreenMain_Advanced.qml"
         mount --bind "$RUN/QMenuPageNoDrag.qml" "$HOME_MENU_QML"
         mount --bind "$RUN/QHMI_HomeScreenMain_Advanced.qml" "$HOME_MAIN_QML"
+        if [ "$BASE" = /rw_data/luce ] && [ -f "$BASE/ui/HomeTiles.sh" ]; then
+            sh "$BASE/ui/HomeTiles.sh" start "${HOME_MAIN_QML%/HomeScreen/*}" ||
+                echo "luce: keeping original tile on this Home layout" >&2
+        fi
         : > "$RUN/mounted_home"
         return 0
     fi

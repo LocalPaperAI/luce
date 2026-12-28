@@ -28,6 +28,9 @@ if [ -f "$RUN/luced.pid" ] && kill -0 "$(cat "$RUN/luced.pid")" 2>/dev/null; the
 fi
 
 # 2. Unmount ONLY the top layer that contains luce's markers (preserves underlying ioniqApp mounts!)
+if [ -f "$BASE/ui/HomeTiles.sh" ]; then
+    sh "$BASE/ui/HomeTiles.sh" stop "${HOME_MAIN_QML%/HomeScreen/*}" || echo "luce: Home tile cleanup failed" >&2
+fi
 if grep -q "LUCE_HOME_LOADER_START" "$HOME_MAIN_QML" 2>/dev/null; then
     umount "$HOME_MAIN_QML" 2>/dev/null || umount -l "$HOME_MAIN_QML" 2>/dev/null || true
 fi

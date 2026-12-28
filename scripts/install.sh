@@ -21,6 +21,10 @@ cp "$SRC/qml/luce_bridge.snippet.qml" "$DST/luce_bridge.snippet.qml"
 cp "$SRC/scripts/patch_home_qml.sh" "$DST/patch_home_qml.sh"
 cp "$SRC/scripts/luce-start.sh" "$DST/luce-start.sh"
 cp "$SRC/scripts/luce-stop.sh" "$DST/luce-stop.sh"
+for asset in HomeTiles.sh HomeTiles.awk HomeLayout.js HomeLuce.js HomeTilePage.qml HomeTiles.qml; do
+    cp "$SRC/ui/$asset" "$DST/ui/$asset"
+    chmod 0644 "$DST/ui/$asset"
+done
 cp "$SRC/ui/LuceApp.qml" "$DST/ui/LuceApp.qml"
 cp "$SRC/ui/icon_luce.png" "$DST/ui/icon_luce.png"
 cp "$SRC/ui/cabin_bg.png" "$DST/ui/cabin_bg.png"
@@ -37,7 +41,7 @@ if command -v chsmack >/dev/null 2>&1; then
                    "$DST/luced" "$DST/libasound_module_pcm_tap.so" \
                    "$DST/luce_bridge.snippet.qml" "$DST/patch_home_qml.sh" \
                    "$DST/luce-start.sh" "$DST/luce-stop.sh" \
-                   "$DST/ui/LuceApp.qml" "$DST/ui/icon_luce.png" \
+                   "$DST/ui"/Home* "$DST/ui/LuceApp.qml" "$DST/ui/icon_luce.png" \
                    "$DST/ui/cabin_bg.png" "$DST/ui/cabin_mask_upper.png" "$DST/ui/cabin_mask_lower.png" 2>/dev/null || true
 fi
 

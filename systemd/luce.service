@@ -1,7 +1,7 @@
 [Unit]
 Description=luce — Hyundai IONIQ 6 Gen5W_L Reactive Ambient Lighting
 DefaultDependencies=no
-After=local-fs.target dbus.service
+After=local-fs.target dbus.service ioniqapp.service
 Before=AppManager.service multi-user.target
 
 [Service]

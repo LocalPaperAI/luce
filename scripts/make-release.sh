@@ -22,6 +22,10 @@ cp "$ROOT/scripts/patch_home_qml.sh"          "$REL/patch_home_qml.sh"
 cp "$ROOT/scripts/luce-start.sh"              "$REL/luce-start.sh"
 cp "$ROOT/scripts/luce-stop.sh"               "$REL/luce-stop.sh"
 cp "$ROOT/systemd/luce.service"               "$REL/systemd/luce.service"
+for asset in HomeTiles.sh HomeTiles.awk HomeLayout.js HomeLuce.js HomeTilePage.qml HomeTiles.qml; do
+    cp "$ROOT/ui/$asset" "$REL/ui/$asset"
+    chmod 0644 "$REL/ui/$asset"
+done
 cp "$ROOT/ui/LuceApp.qml"                     "$REL/ui/LuceApp.qml"
 cp "$ROOT/ui/icon_luce.png"                   "$REL/ui/icon_luce.png"
 cp "$ROOT/ui/cabin_bg.png"                    "$REL/ui/cabin_bg.png"
@@ -39,12 +43,12 @@ chmod 0644 "$REL/luce_bridge.snippet.qml" "$REL/systemd/luce.service" \
     if command -v sha256sum >/dev/null 2>&1; then
         sha256sum luced libasound_module_pcm_tap.so luce_bridge.snippet.qml \
                   patch_home_qml.sh luce-start.sh luce-stop.sh \
-                  systemd/luce.service ui/LuceApp.qml ui/icon_luce.png \
+                  systemd/luce.service ui/Home* ui/LuceApp.qml ui/icon_luce.png \
                   ui/cabin_bg.png ui/cabin_mask_upper.png ui/cabin_mask_lower.png > SHA256SUMS
     else
         shasum -a 256 luced libasound_module_pcm_tap.so luce_bridge.snippet.qml \
                       patch_home_qml.sh luce-start.sh luce-stop.sh \
-                      systemd/luce.service ui/LuceApp.qml ui/icon_luce.png \
+                      systemd/luce.service ui/Home* ui/LuceApp.qml ui/icon_luce.png \
                       ui/cabin_bg.png ui/cabin_mask_upper.png ui/cabin_mask_lower.png > SHA256SUMS
     fi
 )
