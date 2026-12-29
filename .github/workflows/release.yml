@@ -34,12 +34,12 @@ jobs:
           cp deploy/payload.sh "$OUT/stage-install/payload.sh"
           chmod 0755 "$OUT/stage-install/payload.sh"
           cp -R build/release/luce/. "$OUT/stage-install/luce/"
-          : > "$OUT/stage-install/deploy-luce"
+          printf 'install\n' > "$OUT/stage-install/deploy-luce"
           (cd "$OUT/stage-install" && zip -r "../luce-USB-Install.zip" payload.sh deploy-luce luce)
 
           cp deploy/payload.sh "$OUT/stage-uninstall/payload.sh"
           chmod 0755 "$OUT/stage-uninstall/payload.sh"
-          : > "$OUT/stage-uninstall/uninstall-luce"
+          printf 'uninstall\n' > "$OUT/stage-uninstall/uninstall-luce"
           (cd "$OUT/stage-uninstall" && zip -r "../luce-USB-Uninstall.zip" payload.sh uninstall-luce)
 
           tar -C build/release -czf "$OUT/luce-release.tar.gz" luce

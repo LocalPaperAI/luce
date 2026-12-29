@@ -19,15 +19,22 @@ jobs:
       - name: Build release bundle & verify Gen5W_L ABI
         run: ./scripts/make-release.sh
 
-      - name: Verify POSIX shell syntax and BusyBox 1.23.2 constraints
+      - name: Verify shell syntax and BusyBox 1.23.2 constraints
         run: |
           for f in scripts/*.sh deploy/*.sh ui/HomeTiles.sh tests/*.sh; do
             [ -f "$f" ] || continue
-            sh -n "$f"
-            if grep -nE 'awk[[:space:]]+-v|grep[[:space:]].*-[a-zA-Z]*a|sleep[[:space:]]+0\.[0-9]' "$f"; then
-              echo "FAIL: BusyBox-incompatible construct in $f" >&2
-              exit 1
-            fi
+            case "$(head -n 1 "$f")" in
+              *bash*)
+                bash -n "$f"
+                ;;
+              *)
+                sh -n "$f"
+                if grep -nE 'awk[[:space:]]+-v|grep[[:space:]].*-[a-zA-Z]*a|sleep[[:space:]]+0\.[0-9]' "$f"; then
+                  echo "FAIL: BusyBox-incompatible construct in $f" >&2
+                  exit 1
+                fi
+                ;;
+            esac
           done
 
       - name: Verify strict ES5 QML/JS for Qt 5.4
