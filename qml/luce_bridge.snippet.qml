@@ -78,18 +78,62 @@
             return -1
         }
 
+        function isKiaVehicle() {
+            try {
+                if (typeof AppSettingModel !== "undefined" && AppSettingModel !== null) {
+                    return (AppSettingModel.isKMC === true) ? 1 : 0
+                }
+            } catch (e) {}
+            return 0
+        }
+
+        function supportsDualZone() {
+            try {
+                if (typeof modelUsm === "undefined" || modelUsm === null) return 0
+                if (typeof modelUsm.usmLightsCustomColorUpper === "undefined") return 0
+                var lst = modelUsm.listLightsColor
+                if (lst && typeof lst.length === "number" && lst.length > 0 && typeof AppSetting_Enum !== "undefined") {
+                    var isKia = isKiaVehicle()
+                    var singleIdx = isKia
+                        ? AppSetting_Enum.IDXU_COLOR_CUSTOM_RADIO_BTN
+                        : AppSetting_Enum.IDXU_COLOR_HMC_CUSTOM_RADIO_BTN
+                    var dualIdx = isKia
+                        ? AppSetting_Enum.IDXU_COLOR_CUSTOM_RADIO_BTN_DUAL
+                        : AppSetting_Enum.HMC_IDXU_COLOR_CUSTOM_RADIO_BTN_DUAL
+                    var hasSingle = false
+                    var hasDual = false
+                    if (typeof singleIdx === "number" && singleIdx >= 0 && singleIdx < lst.length &&
+                        lst[singleIdx] && lst[singleIdx].itemVisible === true) {
+                        hasSingle = true
+                    }
+                    if (typeof dualIdx === "number" && dualIdx >= 0 && dualIdx < lst.length &&
+                        lst[dualIdx] && lst[dualIdx].itemVisible === true) {
+                        hasDual = true
+                    }
+                    if (hasDual) return 1
+                    if (hasSingle) return 0
+                    /* Neither custom item is visible yet (e.g. before BCM USM options arrive); keep default dual. */
+                    return 1
+                }
+                return 1
+            } catch (e) {}
+            return 0
+        }
+
         function reportState(onDone) {
             if (typeof modelUsm === "undefined" || modelUsm === null) return
             try {
-                var u = modelUsm.usmLightsCustomColorUpper
-                var l = modelUsm.usmLightsCustomColorBottom
+                var hasDual = supportsDualZone()
+                var isKia = isKiaVehicle()
+                var u = hasDual ? modelUsm.usmLightsCustomColorUpper : modelUsm.usmLightsCustomColor
+                var l = hasDual ? modelUsm.usmLightsCustomColorBottom : modelUsm.usmLightsCustomColor
                 var s = modelUsm.usmLightsCustomColor
                 var mc = modelUsm.usmLightIndoorMoodColor
                 var b = modelUsm.usmLightIndoorMoodBrightness
                 var dl = modelUsm.usmLightsLinkDriveMode ? 1 : 0
                 var sl = modelUsm.usmLightsSyncLightWithSpeed ? 1 : 0
                 var cm = detectWheelMode(modelUsm.usmLightsSingleCustomColorTable)
-                var dcm = detectWheelMode(modelUsm.usmLightsDualCustomColorTable)
+                var dcm = hasDual ? detectWheelMode(modelUsm.usmLightsDualCustomColorTable) : cm
                 var busy = isSetupUiOpen()
                 var url = "http://127.0.0.1:8790/report?upper=" + u +
                           "&lower=" + l +
@@ -98,7 +142,9 @@
                           "&bright=" + b +
                           "&drive_link=" + dl +
                           "&speed_link=" + sl +
-                          "&busy=" + busy
+                          "&busy=" + busy +
+                          "&has_dual=" + hasDual +
+                          "&is_kia=" + isKia
                 if (cm >= 0) url += "&color_mode=" + cm
                 if (dcm >= 0) url += "&dual_color_mode=" + dcm
 
@@ -164,7 +210,7 @@
                         enqueueColorWrite("usmLightsCustomColor", (cmd.single >= 0 && cmd.single < 64) ? cmd.single : 8, -1, true)
                     }
                     opQueue.push({ prop: "usmLightIndoorMoodColor", val: mc, waitAck: false })
-                } else if (mc >= 0 && isSingleCustomMoodIndex(mc)) {
+                } else if (!supportsDualZone() || (mc >= 0 && isSingleCustomMoodIndex(mc))) {
                     var rs = (typeof cmd.single === "number" && cmd.single >= 0 && cmd.single < 64) ? cmd.single : cmd.upper
                     enqueueColorWrite("usmLightsCustomColor", rs, -1, true)
                 } else {
@@ -179,10 +225,11 @@
 
             var curMc = modelUsm.usmLightIndoorMoodColor
             var onPreset = !isCustomMoodIndex(curMc)
-            var zoneSwitch = (lastAppliedZone !== cmd.zone)
+            var effZone = (cmd.zone === "single" || !supportsDualZone()) ? "single" : "dual"
+            var zoneSwitch = (lastAppliedZone !== effZone)
             var mustForce = (!!cmd.force) || zoneSwitch || onPreset
 
-            if (cmd.zone === "single") {
+            if (effZone === "single") {
                 enqueueColorWrite("usmLightsCustomColor", cmd.upper, sentSingle, mustForce)
                 sentSingle = cmd.upper
                 lastAppliedZone = "single"

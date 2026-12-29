@@ -43,7 +43,7 @@ function init(editor,    anchor, handler, guard, code, connectHome) {
     edit(anchor, code)
 }
 
-function main(    key) {
+function main(    key, syncConn) {
     init(0)
     after("AppHomeModel.prepareAdvancedDisplayList(nbrItemsPerPage);", "prepareTiles()")
     key = "AppHomeModel.checkTotalPageFromMD()"
@@ -51,6 +51,13 @@ function main(    key) {
     after("function getPageDisplayListModel(index)\n    {", "if (customTiles) return customTiles.view[index]")
     after("AppHomeModel.updateItemTonedown(listItem, itemCount, itemTonedown)", "if (customTiles) customTiles.refresh(AppHomeModel)")
     after("AppHomeModel.updateItemVisible(itemId, visible)", "if (customTiles) customTiles.refresh(AppHomeModel)")
+    after("console.log(\"[3] Not allmenu owner -> ignore.\")", "    if (customTiles) customTiles.refresh(AppHomeModel)")
+    # AppHomeScreen::slotCPPlayStatus -> updateMainListByitemID emits dataChanged on AllMenuPage{1,2,3}Display
+    # without emitting requestUpdateAllMenu/updateItemVisible. Listen directly so Phone Projection swaps live to CarPlay/AA.
+    syncConn = "    Connections { target: typeof AllMenuPage1Display !== \"undefined\" ? AllMenuPage1Display : null; ignoreUnknownSignals: true; onDataChanged: if (customTiles) customTiles.refresh(AppHomeModel) }\n" \
+               "    Connections { target: typeof AllMenuPage2Display !== \"undefined\" ? AllMenuPage2Display : null; ignoreUnknownSignals: true; onDataChanged: if (customTiles) customTiles.refresh(AppHomeModel) }\n" \
+               "    Connections { target: typeof AllMenuPage3Display !== \"undefined\" ? AllMenuPage3Display : null; ignoreUnknownSignals: true; onDataChanged: if (customTiles) customTiles.refresh(AppHomeModel) }\n"
+    edit("    Connections {\n        target: AppHomeModel", syncConn "    Connections {\n        target: AppHomeModel")
 }
 
 function editor(    key) {

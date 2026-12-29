@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.1
+
+      - name: Build release bundle & verify Gen5W_L ABI
+        run: ./scripts/make-release.sh
+
+      - name: Verify POSIX shell syntax and BusyBox 1.23.2 constraints
+        run: |
+          for f in scripts/*.sh deploy/*.sh ui/HomeTiles.sh tests/*.sh; do
+            [ -f "$f" ] || continue
+            sh -n "$f"
+            if grep -nE 'awk[[:space:]]+-v|grep[[:space:]].*-[a-zA-Z]*a|sleep[[:space:]]+0\.[0-9]' "$f"; then
+              echo "FAIL: BusyBox-incompatible construct in $f" >&2
+              exit 1
+            fi
+          done
+
+      - name: Verify strict ES5 QML/JS for Qt 5.4
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+          bad = []
+          for p in list(pathlib.Path("ui").glob("*.qml")) + list(pathlib.Path("ui").glob("*.js")) + list(pathlib.Path("qml").glob("*.qml")):
+              for i, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
+                  code = re.sub(r"//.*", "", line)
+                  if re.search(r"\b(let|const)\b|=>|`", code):
+                      bad.append(f"{p}:{i}: {line.strip()}")
+          if bad:
+              print("ES6 syntax found in Qt 5.4 QML/JS:", file=sys.stderr)
+              print("\n".join(bad), file=sys.stderr)
+              sys.exit(1)
+          print("All QML/JS files are strict ES5.")
+          PY
+
+      - name: Run Home tiles unit tests
+        run: sh tests/home-tiles.sh

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# install_ssh.sh — 1-command SSH install, live update (~3s, no reboot), or uninstall for luce.
+# install_ssh.sh - 1-command SSH install, live update (~3s, no reboot), or uninstall for luce.
 #
 # Usage:
 #   ./deploy/install_ssh.sh [options] <user>@<unit-ip>
@@ -68,8 +68,16 @@ set -eu
 arch="$(uname -m)"
 [ "$arch" = "x86_64" ] || { echo "FAIL: unsupported arch $arch (need x86_64)" >&2; exit 1; }
 [ -d /rw_data ] && [ -w /rw_data ] || { echo "FAIL: /rw_data is not writable" >&2; exit 1; }
-[ -f /app/share/AppSetup/qml_eco3.0/main.qml ] || { echo "FAIL: AppSetup eco3.0 QML not found" >&2; exit 1; }
-[ -f /app/share/AppHomeScreen/qml_eco3.0/component/QMenuPageNoDrag.qml ] || { echo "FAIL: AppHomeScreen eco3.0 QML not found" >&2; exit 1; }
+has_setup=0
+for f in /app/share/AppSetup/qml_eco3.0/main.qml /app/share/AppSetup/qml_new2.0/main.qml /app/share/AppSetup/qml_genesis/main.qml; do
+    [ -f "$f" ] && has_setup=1
+done
+has_home=0
+for f in /app/share/AppHomeScreen/qml_eco3.0/component/QMenuPageNoDrag.qml /app/share/AppHomeScreen/qml_new2.0/component/QMenuPageNoDrag.qml /app/share/AppHomeScreen/qml_genesis/component/QMenuPageNoDrag.qml; do
+    [ -f "$f" ] && has_home=1
+done
+[ "$has_setup" = 1 ] || { echo "FAIL: AppSetup QML not found" >&2; exit 1; }
+[ "$has_home" = 1 ] || { echo "FAIL: AppHomeScreen QML not found" >&2; exit 1; }
 echo "Preflight OK (x86_64 Gen5W_L, /rw_data writable)."
 EOF
 

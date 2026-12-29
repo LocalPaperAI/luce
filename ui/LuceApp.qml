@@ -2,7 +2,7 @@ import QtQuick 2.3
 import HMIEVENTS 1.0
 
 /*
- * LuceApp.qml — Native Hyundai Gen5W_L eco3.0 "Vehicle settings -> Light -> Ambient light"
+ * LuceApp.qml - Native Hyundai / Kia Gen5W_L "Vehicle settings -> Light -> Ambient light"
  * styled touchscreen app for luce (1920x720, Qt 5.4, pure QtQuick 2.3 + ES5 JS).
  *
  * Authentic 3-column Hyundai USM layout (640 | 640 | 640):
@@ -60,6 +60,9 @@ Rectangle {
     // Live daemon telemetry
     property string curMode: "dual"
     property string curProfile: "balanced"
+    property bool alsaTap: true
+    property bool hasDual: true
+    property bool isKia: false
     property bool eepromSafe: true
     property int minIntervalMs: 950
     property bool brightSync: false
@@ -168,6 +171,9 @@ Rectangle {
         if (d.lang === "en" || d.lang === "it") appLang = d.lang;
         if (d.mode !== undefined) curMode = d.mode;
         if (d.profile !== undefined) curProfile = d.profile;
+        if (d.alsa_tap !== undefined) alsaTap = !!d.alsa_tap;
+        if (d.has_dual !== undefined) hasDual = !!d.has_dual;
+        if (d.is_kia !== undefined) isKia = !!d.is_kia;
         if (d.eeprom_safe !== undefined) eepromSafe = !!d.eeprom_safe;
         if (d.min_interval_ms !== undefined) minIntervalMs = d.min_interval_ms;
         if (d.bright_sync !== undefined) brightSync = !!d.bright_sync;
@@ -970,13 +976,75 @@ Rectangle {
                 }
             }
 
+            // Audio-reactive ALSA tap toggle (persisted + live mount/unmount)
+            Item {
+                width: 640; height: 146
+                Rectangle { anchors.fill: parent; visible: alsaMa.pressed; color: cPressed }
+                Rectangle {
+                    id: alsaChk
+                    x: 34; y: 28
+                    width: 40; height: 40; radius: 8
+                    color: alsaTap ? cAccent : cCtrlOff
+                    border.color: alsaTap ? cAccent : cCtrlBorder
+                    border.width: 1
+                    Canvas {
+                        visible: alsaTap
+                        anchors.centerIn: parent
+                        width: 24; height: 22
+                        onVisibleChanged: if (visible) requestPaint()
+                        Component.onCompleted: requestPaint()
+                        onPaint: {
+                            var ctx = getContext("2d");
+                            ctx.clearRect(0, 0, width, height);
+                            ctx.strokeStyle = "#FFFFFF";
+                            ctx.lineWidth = 3.2;
+                            ctx.lineCap = "round";
+                            ctx.lineJoin = "round";
+                            ctx.beginPath();
+                            ctx.moveTo(4, 11.5);
+                            ctx.lineTo(9.5, 17);
+                            ctx.lineTo(20, 5.5);
+                            ctx.stroke();
+                        }
+                    }
+                }
+                Column {
+                    anchors.left: alsaChk.right; anchors.leftMargin: 24
+                    anchors.right: parent.right; anchors.rightMargin: 28
+                    y: 22; spacing: 6
+                    Text {
+                        width: parent.width
+                        text: tr("Tap audio ALSA", "Audio-reactive ALSA tap")
+                        color: cText; font.family: "HKMC_FONT_R"; font.pixelSize: 33
+                        elide: Text.ElideRight
+                    }
+                    Text {
+                        width: parent.width
+                        text: tr("Cattura audio per modalità Musica/Dual. Disattiva per isolare ALSA.",
+                                 "Tap main audio for Music/Dual modes. Turn off to leave stock ALSA untouched.")
+                        color: cTextSub; font.family: "HKMC_FONT_R"; font.pixelSize: 21
+                        lineHeight: 1.18; wrapMode: Text.WordWrap; maximumLineCount: 2; elide: Text.ElideRight
+                    }
+                }
+                Rectangle { anchors.bottom: parent.bottom; anchors.left: parent.left; anchors.right: parent.right; anchors.leftMargin: 24; anchors.rightMargin: 24; height: 1; color: cDivider }
+                MouseArea {
+                    id: alsaMa; anchors.fill: parent
+                    onClicked: {
+                        playBeep();
+                        var nv = alsaTap ? 0 : 1;
+                        sendCmd("/settings?alsa_tap=" + nv,
+                                tr("Tap audio ALSA", "Audio-reactive ALSA tap") + (nv ? ": ON" : ": OFF"));
+                    }
+                }
+            }
+
             // Clean OEM Info rows
             Item {
                 width: 640; height: 120
                 Column {
                     x: 36; anchors.verticalCenter: parent.verticalCenter; spacing: 6
                     Text { text: tr("Informazioni app", "App information"); color: cText; font.family: "HKMC_FONT_R"; font.pixelSize: 30 }
-                    Text { text: "luce v0.3  ·  Hyundai IONIQ 6 Gen5W_L  ·  GPL-3.0"; color: cTextSub; font.family: "HKMC_FONT_R"; font.pixelSize: 22 }
+                    Text { text: "luce v0.4  ·  Hyundai / Kia Gen5W_L  ·  GPL-3.0"; color: cTextSub; font.family: "HKMC_FONT_R"; font.pixelSize: 22 }
                 }
                 Rectangle { anchors.bottom: parent.bottom; anchors.left: parent.left; anchors.right: parent.right; anchors.leftMargin: 24; anchors.rightMargin: 24; height: 1; color: cDivider }
             }
@@ -1094,7 +1162,7 @@ Rectangle {
             Canvas {
                 id: lowerGlowCanvas
                 anchors.fill: parent
-                visible: curMode !== "off"
+                visible: curMode !== "off" && hasDual
                 opacity: Math.max(0.45, Math.min(1.0, curBright / 10.0 + 0.15))
                 property string maskUrl: Qt.resolvedUrl("cabin_mask_lower.png")
                 Component.onCompleted: loadImage(maskUrl)
@@ -1135,12 +1203,13 @@ Rectangle {
                 }
                 Text {
                     anchors.verticalCenter: parent.verticalCenter
-                    text: "Upper  " + upperHex.toUpperCase()
+                    text: (hasDual ? "Upper  " : tr("Colore  ", "Color  ")) + upperHex.toUpperCase()
                     color: cTextSub; font.family: "HKMC_FONT_R"; font.pixelSize: 22
                 }
             }
 
             Row {
+                visible: hasDual
                 spacing: 10
                 Rectangle {
                     width: 18; height: 18; radius: 3

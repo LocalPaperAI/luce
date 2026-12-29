@@ -1,5 +1,5 @@
 /*
- * luced — luce v0.3: Hyundai IONIQ 6 Gen5W_L Reactive Ambient Light Daemon
+ * luced - luce v0.4: Hyundai / Kia Gen5W_L Reactive Ambient Light Daemon
  *
  * Verified live inputs:
  *   1. Vehicle Speed:
@@ -47,6 +47,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -93,8 +94,10 @@ typedef struct {
     /* Configuration */
     char lang[8];
     const char *settings_path;
+    const char *shm_path;
     sync_mode_t mode;
     wear_profile_t profile;
+    int alsa_tap;
     int bright_sync;
     int auto_charge;
     int regen_overlay;
@@ -212,6 +215,8 @@ typedef struct {
     int bridge_seen;
     uint64_t bridge_last_ms;
     int setup_busy;          /* 1 while user has OEM Vehicle Settings open */
+    int has_dual;            /* 1 if vehicle supports dual-zone ambient lighting (0 on single-zone EV6/new2.0) */
+    int is_kia;              /* 1 if AppSettingModel.isKMC === true */
     int color_mode;          /* Single-zone wheel LUT: 1 = New HMC, 0 = Legacy */
     int dual_color_mode;     /* Dual-zone wheel LUT:   1 = New HMC, 0 = Legacy */
     int orig_captured;
@@ -334,10 +339,11 @@ static void save_settings(const app_state_t *st) {
     FILE *f = fopen(tmp, "w");
     if (!f) return;
     fprintf(f,
-        "schema=3\n"
+        "schema=4\n"
         "lang=%s\n"
         "mode=%s\n"
         "profile=%s\n"
+        "alsa_tap=%d\n"
         "bright_sync=%d\n"
         "auto_charge=%d\n"
         "regen_overlay=%d\n"
@@ -347,6 +353,7 @@ static void save_settings(const app_state_t *st) {
         st->lang[0] ? st->lang : "it",
         mode_name(st->mode),
         profile_name(st->profile),
+        st->alsa_tap,
         st->bright_sync,
         st->auto_charge,
         st->regen_overlay,
@@ -385,7 +392,8 @@ static void load_settings(app_state_t *st) {
             if (strcmp(eq, "safe") == 0)          apply_profile(st, PROFILE_SAFE);
             else if (strcmp(eq, "balanced") == 0) apply_profile(st, PROFILE_BALANCED);
             else if (strcmp(eq, "pulse") == 0)    apply_profile(st, PROFILE_PULSE);
-        } else if (strcmp(line, "bright_sync") == 0)   st->bright_sync = atoi(eq) ? 1 : 0;
+        } else if (strcmp(line, "alsa_tap") == 0)      st->alsa_tap = atoi(eq) ? 1 : 0;
+        else if (strcmp(line, "bright_sync") == 0)   st->bright_sync = atoi(eq) ? 1 : 0;
         else if (strcmp(line, "auto_charge") == 0)     st->auto_charge = atoi(eq) ? 1 : 0;
         else if (strcmp(line, "regen_overlay") == 0)   st->regen_overlay = atoi(eq) ? 1 : 0;
         else if (strcmp(line, "alert_turn") == 0)      st->alert_turn = atoi(eq) ? 1 : 0;
@@ -432,9 +440,9 @@ static ambient_shm_t *open_audio_shm(const char *path) {
     int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0666);
     if (fd < 0) return NULL;
     (void)fchmod(fd, 0666);
-    struct stat st;
-    if (fstat(fd, &st) != 0) { close(fd); return NULL; }
-    if ((size_t)st.st_size < sizeof(ambient_shm_t)) {
+    off_t cur_sz = lseek(fd, 0, SEEK_END);
+    if (cur_sz < 0) { close(fd); return NULL; }
+    if ((size_t)cur_sz < sizeof(ambient_shm_t)) {
         if (ftruncate(fd, (off_t)sizeof(ambient_shm_t)) != 0) { close(fd); return NULL; }
     }
     void *mem = mmap(NULL, sizeof(ambient_shm_t), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
@@ -1162,6 +1170,51 @@ static void update_derived_inputs(app_state_t *st, uint64_t t_ms) {
     }
 }
 
+static void resolve_base_dir(const app_state_t *st, char *out, size_t out_sz) {
+    if (st->settings_path && st->settings_path[0]) {
+        const char *slash = strrchr(st->settings_path, '/');
+        if (slash && slash > st->settings_path) {
+            size_t len = (size_t)(slash - st->settings_path);
+            if (len >= out_sz) len = out_sz - 1;
+            memcpy(out, st->settings_path, len);
+            out[len] = '\0';
+            return;
+        }
+    }
+    const char *env = getenv("LUCE_BASE");
+    snprintf(out, out_sz, "%s", (env && env[0]) ? env : "/rw_data/luce");
+}
+
+static void apply_alsa_tap_toggle(app_state_t *st, int enable) {
+    st->alsa_tap = enable ? 1 : 0;
+    char base[256], marker[300], script[300];
+    resolve_base_dir(st, base, sizeof(base));
+    snprintf(marker, sizeof(marker), "%s/no_alsa_tap", base);
+    if (st->alsa_tap) {
+        (void)unlink(marker);
+    } else {
+        int fd = open(marker, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (fd >= 0) close(fd);
+    }
+#ifdef __linux__
+    snprintf(script, sizeof(script), "%s/luce-start.sh", base);
+    if (access(script, R_OK) == 0) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            execl("/bin/sh", "sh", script, st->alsa_tap ? "--alsa-tap-on" : "--alsa-tap-off", (char *)NULL);
+            _exit(127);
+        } else if (pid > 0) {
+            (void)waitpid(pid, NULL, 0);
+        }
+    }
+    if (st->alsa_tap && !st->shm && st->shm_path) {
+        st->shm = open_audio_shm(st->shm_path);
+    }
+#else
+    (void)script;
+#endif
+}
+
 static void evaluate_lighting(app_state_t *st, uint64_t t_ms) {
     update_derived_inputs(st, t_ms);
 
@@ -1186,7 +1239,7 @@ static void evaluate_lighting(app_state_t *st, uint64_t t_ms) {
     int power_valid  = st->sim_power_active ? 1 : st->ev_power_valid;
     float power_now  = st->ev_power_ema_kw;
 
-    int want_dual     = (st->mode == MODE_DUAL || st->mode == MODE_REGEN);
+    int want_dual     = st->has_dual ? (st->mode == MODE_DUAL || st->mode == MODE_REGEN) : 0;
     int eff_cm        = want_dual ? st->dual_color_mode : st->color_mode;
     int target_upper  = st->last_sent_upper >= 0 ? st->last_sent_upper : map_hmc_idx(6, eff_cm);
     int target_lower  = st->last_sent_lower >= 0 ? st->last_sent_lower : map_hmc_idx(12, eff_cm);
@@ -1216,13 +1269,13 @@ static void evaluate_lighting(app_state_t *st, uint64_t t_ms) {
         fast_event    = 1;
     } else if (st->alert_turn && (st->hazard_on || st->turn_left || st->turn_right)) {
         st->active_alert = st->hazard_on ? "hazard" : "turn";
-        want_dual     = 1;
+        want_dual     = st->has_dual ? 1 : 0;
         target_upper  = map_hmc_idx(60, eff_cm); /* Warm Amber Gold */
         target_lower  = map_hmc_idx(47, eff_cm);
         fast_event    = 1;
     } else if (st->alert_door && st->door_open) {
         st->active_alert = "door";
-        want_dual     = 1;
+        want_dual     = st->has_dual ? 1 : 0;
         target_upper  = map_hmc_idx(0, eff_cm);  /* Bright Welcome Mint-White */
         target_lower  = map_hmc_idx(6, eff_cm);  /* Electric Cyan */
         target_bright = 9;
@@ -1248,7 +1301,7 @@ static void evaluate_lighting(app_state_t *st, uint64_t t_ms) {
         }
         /* 3. Dedicated Regen / Acceleration Visualizer (EMA + +/-7 kW Schmitt bands) */
         else if (st->mode == MODE_REGEN) {
-            want_dual = 1;
+            want_dual = st->has_dual ? 1 : 0;
             int pb = power_valid ? st->cur_power_band : 2;
             target_upper = power_band_to_upper_idx(pb, eff_cm);
             target_lower = power_band_to_lower_idx(pb, eff_cm);
@@ -1499,7 +1552,7 @@ static void send_http(int fd, int code, const char *ctype, const char *body, siz
 
 static const char INDEX_HTML[] =
 "<!doctype html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
-"<title>luce — IONIQ 6 Ambient Sync</title><style>"
+"<title>luce - Hyundai / Kia Gen5W_L Ambient Sync</title><style>"
 "body{font-family:system-ui,sans-serif;background:#0b101b;color:#e7eefc;margin:0;padding:18px;max-width:760px}"
 "h1{font-size:22px;margin:0 0 12px}.row{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}"
 "button{background:#1b263b;color:#e7eefc;border:1px solid #33486b;border-radius:10px;padding:9px 14px;font-size:14px;cursor:pointer}"
@@ -1508,7 +1561,7 @@ static const char INDEX_HTML[] =
 ".bar{height:24px;border-radius:12px;margin:6px 0;transition:background .3s}.m{height:10px;background:#1e2c44;border-radius:6px;overflow:hidden}"
 ".m>div{height:100%;background:#18d8fc;transition:width .1s}pre{font-size:12px;color:#9bb0d3;overflow:auto}"
 ".warn{color:#ffb347;font-size:13px}"
-"</style></head><body><h1>luce v0.3 · IONIQ 6</h1>"
+"</style></head><body><h1>luce v0.4 · Gen5W_L</h1>"
 "<div class=card><div><b>Mode</b></div><div class=row>"
 "<button id=m_dual onclick=\"setM('dual')\">Dual</button>"
 "<button id=m_speed onclick=\"setM('speed')\">Speed</button>"
@@ -1590,7 +1643,7 @@ static void handle_http_client(int cfd, app_state_t *st, uint64_t t_ms) {
         int was_seen       = st->bridge_seen;
         st->bridge_seen    = 1;
         st->bridge_last_ms = t_ms;
-        int u = 0, l = 0, s = 0, mc = -1, b = 0, dl = 0, sl = 0, cm = 1, dcm = 1, busy = 0;
+        int u = 0, l = 0, s = 0, mc = -1, b = 0, dl = 0, sl = 0, cm = 1, dcm = 1, busy = 0, hd = 1, kia = 0;
         int has_u  = query_get_int(query, "upper", &u);
         int has_l  = query_get_int(query, "lower", &l);
         int has_s  = query_get_int(query, "single", &s);
@@ -1601,6 +1654,8 @@ static void handle_http_client(int cfd, app_state_t *st, uint64_t t_ms) {
         if (query_get_int(query, "drive_link", &dl))       st->drive_link      = dl ? 1 : 0;
         if (query_get_int(query, "speed_link", &sl))       st->oem_speed_link  = sl ? 1 : 0;
         if (query_get_int(query, "busy", &busy))           st->setup_busy      = busy ? 1 : 0;
+        if (query_get_int(query, "has_dual", &hd))         st->has_dual        = hd ? 1 : 0;
+        if (query_get_int(query, "is_kia", &kia))          st->is_kia          = kia ? 1 : 0;
 
         if ((!st->orig_captured || st->mode == MODE_OFF) && (has_u || has_s || has_mc)) {
             st->orig_upper      = (has_u && u >= 0 && u < 64) ? u : ((has_s && s >= 0 && s < 64) ? s : 6);
@@ -1635,6 +1690,9 @@ static void handle_http_client(int cfd, app_state_t *st, uint64_t t_ms) {
         int ival = 0;
         if (query_get_int(query, "min_ms", &ival) && ival >= 250 && ival <= 30000) {
             st->min_interval_ms = (uint64_t)ival;
+        }
+        if (query_get_int(query, "alsa_tap", &ival)) {
+            apply_alsa_tap_toggle(st, ival);
         }
         if (query_get_int(query, "bright_sync", &ival)) {
             st->bright_sync      = ival ? 1 : 0;
@@ -1675,11 +1733,19 @@ static void handle_http_client(int cfd, app_state_t *st, uint64_t t_ms) {
         send_http(cfd, 200, "application/json", body, (size_t)len);
     } else if (strcmp(target, "/settings") == 0 || strcmp(target, "/api/settings/lang") == 0) {
         char val[32];
+        int ival = 0;
+        int changed_set = 0;
         if (query_get_str(query, "lang", val, sizeof(val))) {
             snprintf(st->lang, sizeof(st->lang), "%s", (strcmp(val, "en") == 0) ? "en" : "it");
-            save_settings(st);
+            changed_set = 1;
         }
-        int len = snprintf(body, sizeof(body), "{\"ok\":true,\"lang\":\"%s\"}\n", st->lang);
+        if (query_get_int(query, "alsa_tap", &ival)) {
+            apply_alsa_tap_toggle(st, ival);
+            changed_set = 1;
+        }
+        if (changed_set) save_settings(st);
+        int len = snprintf(body, sizeof(body), "{\"ok\":true,\"lang\":\"%s\",\"alsa_tap\":%s}\n",
+                           st->lang, st->alsa_tap ? "true" : "false");
         send_http(cfd, 200, "application/json", body, (size_t)len);
     } else if (strcmp(target, "/sim") == 0) {
         int ival = 0;
@@ -1754,6 +1820,9 @@ static void handle_http_client(int cfd, app_state_t *st, uint64_t t_ms) {
             "  \"lang\": \"%s\",\n"
             "  \"mode\": \"%s\",\n"
             "  \"profile\": \"%s\",\n"
+            "  \"alsa_tap\": %s,\n"
+            "  \"has_dual\": %s,\n"
+            "  \"is_kia\": %s,\n"
             "  \"color_mode\": %d,\n"
             "  \"eeprom_safe\": %s,\n"
             "  \"min_interval_ms\": %llu,\n"
@@ -1812,7 +1881,11 @@ static void handle_http_client(int cfd, app_state_t *st, uint64_t t_ms) {
             "  \"max_tx_per_hour\": %d,\n"
             "  \"tx_rate_limited\": %llu\n"
             "}\n",
-            st->lang, mode_name(st->mode), profile_name(st->profile), st->color_mode,
+            st->lang, mode_name(st->mode), profile_name(st->profile),
+            st->alsa_tap ? "true" : "false",
+            st->has_dual ? "true" : "false",
+            st->is_kia ? "true" : "false",
+            st->color_mode,
             (st->min_interval_ms >= 900) ? "true" : "false",
             (unsigned long long)st->min_interval_ms,
             st->bright_sync ? "true" : "false",
@@ -1956,7 +2029,11 @@ int main(int argc, char **argv) {
     memset(&st, 0, sizeof(st));
     snprintf(st.lang, sizeof(st.lang), "it");
     st.settings_path    = "/rw_data/luce/settings.conf";
+    st.shm_path         = AMBIENT_SHM_PATH;
     st.mode             = MODE_DUAL;
+    st.alsa_tap         = 1;
+    st.has_dual         = 1;
+    st.is_kia           = 0;
     st.color_mode       = 1;
     st.dual_color_mode  = 1;
     st.bright_sync      = 0;
@@ -2001,6 +2078,12 @@ int main(int argc, char **argv) {
         }
     }
     load_settings(&st);
+    {
+        char base[256], marker[300];
+        resolve_base_dir(&st, base, sizeof(base));
+        snprintf(marker, sizeof(marker), "%s/no_alsa_tap", base);
+        if (access(marker, F_OK) == 0) st.alsa_tap = 0;
+    }
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--mode") == 0 && i + 1 < argc) {
@@ -2033,6 +2116,7 @@ int main(int argc, char **argv) {
             st.settings_path = argv[++i];
         } else if (strcmp(argv[i], "--shm") == 0 && i + 1 < argc) {
             shm_path = argv[++i];
+            st.shm_path = shm_path;
         } else if (strcmp(argv[i], "--get") == 0 && i + 1 < argc) {
             get_path = argv[++i];
         } else if (strcmp(argv[i], "--send-off") == 0) {
@@ -2070,9 +2154,10 @@ int main(int argc, char **argv) {
 #endif
 
     fprintf(stderr,
-        "luced v0.3: started on %s:%d mode=%s profile=%s (%llums) shm=%s can0=%s can1=%s can2=%s dbus=%s\n",
+        "luced v0.4: started on %s:%d mode=%s profile=%s (%llums) alsa_tap=%d shm=%s can0=%s can1=%s can2=%s dbus=%s\n",
         bind_ip, port, mode_name(st.mode), profile_name(st.profile),
         (unsigned long long)st.min_interval_ms,
+        st.alsa_tap,
         st.shm ? "ok" : "none",
         can0_fd >= 0 ? can_if : "none",
         can1_fd >= 0 ? can1_if : "none",

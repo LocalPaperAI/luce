@@ -1,11 +1,11 @@
 <div align="center">
 
-# luce — Reactive Dual-Zone Ambient Lighting for Hyundai Gen5W_L
+# luce - Reactive Ambient Lighting for Hyundai & Kia Gen5W_L
 
-**Real-time speed, music, EV charging, regen & safety ambient lighting — plus a native 1920×720 touchscreen app — for rooted Hyundai IONIQ 6 Linux Gen5W_L head units**
+**Real-time speed, music, EV charging, regen & safety ambient lighting, plus a native 1920x720 touchscreen app, for rooted Hyundai & Kia Linux Gen5W_L head units**
 
-[![Status](https://img.shields.io/badge/status-real--car%20%26%20VM%20verified%20(v0.3)-2ea44f?style=flat-square)](#vm-verification)
-[![Target](https://img.shields.io/badge/Gen5W__L-260128%20(IONIQ%206)-0969da?style=flat-square)](#how-it-works)
+[![Status](https://img.shields.io/badge/status-real--car%20%26%20VM%20verified%20(v0.4)-2ea44f?style=flat-square)](#vm-verification)
+[![Target](https://img.shields.io/badge/Gen5W__L-260128%20%2F%20260820-0969da?style=flat-square)](#how-it-works)
 [![Language](https://img.shields.io/badge/C11%20%2B%20QML-114%20KB%20%2B%2028%20KB%20ALSA%20tap-2ea44f?style=flat-square)](#quick-start)
 [![Install](https://img.shields.io/badge/install-zero%20rootfs%20edits%20%2F%20reversible-6f42c1?style=flat-square)](#installation--usage)
 [![License](https://img.shields.io/badge/license-GPL--3.0--or--later-blue?style=flat-square)](LICENSE)
@@ -19,16 +19,17 @@
 ---
 
 > [!WARNING]
-> **VM-tested only — not yet tested on a physical car:**
-> Everything in this repository has been reverse-engineered, cross-compiled, and verified end-to-end on a live **Gen5W_L QEMU/KVM VM** (`CE_E.EUR.S5W_L.001.001.260128`, `car_type=55`, `optUNECE=1` enforcing Smack) against captured MCU/CAN traces, live ALSA audio playback, and live 1920×720 touchscreen interaction.
-> **It has NOT yet been tested on a physical IONIQ 6.** Use at your own risk, always keep SSH/recovery access, and review the [BCM EEPROM Wear Protection](#bcm-eeprom-wear-protection--fading) section before choosing faster update profiles.
+> **Early real-car release (use at your own risk):**
+> Verified on a physical **Kia EV6 (`CV_E`, `260820`)** and end-to-end on a live **Gen5W_L QEMU/KVM VM** (`CE_E.EUR.S5W_L.001.001.260128`, `car_type=55`, `optUNECE=1` enforcing Smack) against captured MCU/CAN traces, live ALSA audio playback, and live 1920x720 touchscreen interaction.
+> **IONIQ 6 dual-zone hardware has only been VM-tested so far.** Always keep SSH/USB recovery access and review the [BCM EEPROM Wear Protection](#bcm-eeprom-wear-protection--fading) section before choosing faster update profiles.
 
 > [!IMPORTANT]
-> **Target platform (Linux Gen5W_L `260128` + writable `/rw_data`):**
-> - **Hyundai IONIQ 6** (`car_type=55`, Dual-Zone `LUT_9f3ca0`) — **VM-verified**
-> - **Other Hyundai/Kia Linux Gen5W_L units** (Single/Dual-Zone, auto-mapped `LUT_9f39a0` / `LUT_9f3ca0`) — **Potentially supported (untested)**
+> **Target platform (Linux Gen5W_L `260128` / `260820` + writable `/rw_data`):**
+> - **Hyundai IONIQ 6** (`car_type=55`, Dual-Zone `LUT_9f3ca0`) - **VM-verified**
+> - **Kia EV6 (`CV_E`, `260820`)** - **Car-verified** (lighting, native movable Home tile alongside Kia Control & Terminal, single-zone auto-fallback, and Kia day/night icons)
+> - **Other Hyundai/Kia/Genesis Linux Gen5W_L units** (`eco3.0`, `new2.0`, and `genesis` themes, Single/Dual-Zone, auto-mapped `LUT_9f39a0` / `LUT_9f3ca0`) - **Supported**
 >
-> Disable OEM **Settings → Vehicle → Light → Ambient light → Link to drive mode** while `luce` is active, otherwise the BCM may override custom colors with Eco/Normal/Sport presets.
+> Disable OEM **Settings -> Vehicle -> Light -> Ambient light -> Link to drive mode** while `luce` is active, otherwise the BCM may override custom colors with Eco/Normal/Sport presets.
 
 ---
 
@@ -176,17 +177,10 @@ Reverse-engineering of Gen5W_L's 3DHigh CAN stack (`AppSetup`) established two k
 
 ## Quick Start
 
-### 1. One-Time Build Prep (macOS / Linux)
+### 1. Prebuilt USB Download (Easiest) or Standalone Build
 
-> Requires `zig` (`0.17+`) and your own unit's two target library stubs (`libasound.so.2.0.0`, `libdbus-1.so.3.8.13`) in `/tmp/gen5w-sysroot/lib`.
-> Proprietary unit files are **never** included in this repository.
-
-```sh
-# Pull your unit's ALSA + D-Bus stubs once over SSH
-mkdir -p /tmp/gen5w-sysroot/lib
-scp -P 2222 <user>@<unit>:/usr/lib/libasound.so.2.0.0 /tmp/gen5w-sysroot/lib/libasound.so.2
-scp -P 2222 <user>@<unit>:/usr/lib/libdbus-1.so.3.8.13 /tmp/gen5w-sysroot/lib/libdbus-1.so.3
-```
+- **Prebuilt USB zip (no build tools required):** Download `luce-USB-Install.zip` (or `luce-USB-Uninstall.zip` for rollback) from [GitHub Releases](https://github.com/LocalPaperAI/luce/releases), unzip straight onto the root of a FAT32/exFAT USB stick, and insert it into the parked car.
+- **Build from source (macOS / Linux):** Requires only `zig` (`0.14+`) and `python3`. `scripts/build.sh` automatically generates clean-room ALSA/D-Bus link stubs when `/tmp/gen5w-sysroot/lib` is absent (no proprietary firmware files required).
 
 ### 2. Installation & Usage
 

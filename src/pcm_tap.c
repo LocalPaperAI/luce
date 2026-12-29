@@ -1,5 +1,5 @@
 /*
- * libasound_module_pcm_tap.so — Zero-glitch ALSA extplug PCM tap for Gen5W_L
+ * libasound_module_pcm_tap.so - Zero-glitch ALSA extplug PCM tap for Gen5W_L
  *
  * Passes all S16_LE audio frames bit-for-bit untouched to the slave PCM
  * (e.g. main_48k_dmix) while mirroring stereo samples into a lock-free
@@ -57,14 +57,13 @@ static ambient_shm_t *tap_map_shm(void) {
     }
     (void)fchmod(fd, 0666);
 
-    struct stat st;
-    if (fstat(fd, &st) != 0) {
+    size_t sz = sizeof(ambient_shm_t);
+    off_t cur_sz = lseek(fd, 0, SEEK_END);
+    if (cur_sz < 0) {
         close(fd);
         return NULL;
     }
-
-    size_t sz = sizeof(ambient_shm_t);
-    if ((size_t)st.st_size < sz) {
+    if ((size_t)cur_sz < sz) {
         if (ftruncate(fd, (off_t)sz) != 0) {
             close(fd);
             return NULL;

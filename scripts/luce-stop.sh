@@ -4,7 +4,6 @@ set -eu
 
 BASE="${LUCE_BASE:-/rw_data/luce}"
 RUN="/run/luce"
-MAIN_QML="/app/share/AppSetup/qml_eco3.0/main.qml"
 ASOUND_CONF="/etc/asound.conf"
 PORT="${LUCE_PORT:-8790}"
 
@@ -40,9 +39,11 @@ for home in /app/share/AppHomeScreen/qml_eco3.0 /app/share/AppHomeScreen/qml_new
         umount "$HOME_MENU_QML" 2>/dev/null || umount -l "$HOME_MENU_QML" 2>/dev/null || true
     fi
 done
-if grep -q "GEN5W_AMBIENT_SYNC_BRIDGE_START" "$MAIN_QML" 2>/dev/null; then
-    umount "$MAIN_QML" 2>/dev/null || umount -l "$MAIN_QML" 2>/dev/null || true
-fi
+for setup_qml in /app/share/AppSetup/qml_eco3.0/main.qml /app/share/AppSetup/qml_new2.0/main.qml /app/share/AppSetup/qml_genesis/main.qml; do
+    if grep -q "GEN5W_AMBIENT_SYNC_BRIDGE_START" "$setup_qml" 2>/dev/null; then
+        umount "$setup_qml" 2>/dev/null || umount -l "$setup_qml" 2>/dev/null || true
+    fi
+done
 if grep -q "LUCE_ALSA_TAP" "$ASOUND_CONF" 2>/dev/null; then
     umount "$ASOUND_CONF" 2>/dev/null || umount -l "$ASOUND_CONF" 2>/dev/null || true
 fi

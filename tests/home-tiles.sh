@@ -22,6 +22,10 @@ if [ "$#" -eq 0 ]; then
     # Exercise the actual delegate binding against both lighting modes.
     echo 'property var iconSource: []' > "$tmp/icon"
     TILE_FILE=QMenuItemAllowEmpty.qml awk "$program" "$tmp/icon" > "$tmp/delegate"
+    # Verify AllMenuPage{1,2,3}Display dataChanged + HomeTiles.qml refresh sync for Phone Projection -> Apple CarPlay
+    grep -q 'onDataChanged: if (customTiles) customTiles.refresh(AppHomeModel)' ui/HomeTiles.awk
+    grep -q 'page.setProperty(idx, "iconN", iN)' ui/HomeTiles.qml
+    grep -q 'page.setProperty(idx, "label", lbl)' ui/HomeTiles.qml
     node - "$tmp/delegate" <<'JS'
 const assert = require('node:assert/strict')
 const source = require('node:fs').readFileSync(process.argv[2], 'utf8')

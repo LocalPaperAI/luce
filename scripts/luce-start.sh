@@ -1,8 +1,8 @@
 #!/bin/sh
 # Runtime start script for luce (zero rootfs edits!)
 # Uses tmpfs bind-mounts under /run/luce for:
-#   - /etc/asound.conf (ALSA extplug PCM tap)
-#   - /app/share/AppSetup/qml_eco3.0/main.qml (AppSetup modelUsm bridge)
+#   - /etc/asound.conf (ALSA extplug PCM tap, opt-out via no_alsa_tap or alsa_tap=0)
+#   - /app/share/AppSetup/qml_*/main.qml (AppSetup modelUsm bridge)
 #   - /app/share/AppHomeScreen/qml_*/component/QMenuPageNoDrag.qml (luce Home tile)
 #   - /app/share/AppHomeScreen/qml_*/HomeScreen/QHMI_HomeScreenMain_Advanced.qml (LuceApp overlay)
 # Includes post-boot overlay self-heal so late boot services (e.g. ioniqApp) never hide luce's tile.
@@ -10,7 +10,6 @@ set -eu
 
 BASE="${LUCE_BASE:-/rw_data/luce}"
 RUN="/run/luce"
-MAIN_QML="/app/share/AppSetup/qml_eco3.0/main.qml"
 ASOUND_CONF="/etc/asound.conf"
 
 TAP_SO="$BASE/libasound_module_pcm_tap.so"
@@ -29,6 +28,12 @@ smack_open() {
     fi
 }
 
+smack_star() {
+    if command -v chsmack >/dev/null 2>&1; then
+        chsmack -a "*" "$1" 2>/dev/null || true
+    fi
+}
+
 reload_proc() {
     app="$1"
     if command -v pkill >/dev/null 2>&1; then
@@ -41,7 +46,76 @@ reload_proc() {
     fi
 }
 
-ensure_setup_bridge() {
+ensure_shm_ring() {
+    if [ ! -e /dev/shm/ambient_pcm_ring ]; then
+        : > /dev/shm/ambient_pcm_ring
+    fi
+    chmod 0666 /dev/shm/ambient_pcm_ring 2>/dev/null || true
+    smack_star /dev/shm/ambient_pcm_ring
+}
+
+enable_alsa_tap() {
+    mkdir -p "$RUN"
+    smack_open "$RUN"
+    ensure_shm_ring
+    if grep -q "LUCE_ALSA_TAP" "$ASOUND_CONF" 2>/dev/null; then
+        return 0
+    fi
+    [ -r "$ASOUND_CONF" ] || return 1
+    [ -f "$TAP_SO" ] || return 1
+    smack_open "$TAP_SO"
+    sed 's/^pcm\.main_48k[[:space:]]*{/pcm.luce_orig_main_48k {/' "$ASOUND_CONF" > "$RUN/asound.conf.tmp"
+    if ! grep -q '^pcm\.luce_orig_main_48k' "$RUN/asound.conf.tmp" 2>/dev/null; then
+        rm -f "$RUN/asound.conf.tmp"
+        echo "luce: WARNING: stock pcm.main_48k not found in $ASOUND_CONF; skipping ALSA tap" >&2
+        return 1
+    fi
+    if [ -r /proc/asound/pcm ] && grep -q "Dummy PCM" /proc/asound/pcm 2>/dev/null; then
+        sed 's/"hw:0,2"/"hw:0,0"/g' "$RUN/asound.conf.tmp" > "$RUN/asound.conf.vm"
+        mv -f "$RUN/asound.conf.vm" "$RUN/asound.conf.tmp"
+    fi
+    cat >> "$RUN/asound.conf.tmp" <<EOF
+
+# === LUCE_ALSA_TAP ===
+pcm_type.tap {
+    lib "$TAP_SO"
+}
+
+pcm.main_48k {
+    type tap
+    slave.pcm "luce_orig_main_48k"
+}
+EOF
+    mv -f "$RUN/asound.conf.tmp" "$RUN/asound.conf"
+    chmod 0644 "$RUN/asound.conf"
+    smack_open "$RUN/asound.conf"
+    mount --bind "$RUN/asound.conf" "$ASOUND_CONF"
+    : > "$RUN/mounted_asound"
+    return 0
+}
+
+disable_alsa_tap() {
+    if grep -q "LUCE_ALSA_TAP" "$ASOUND_CONF" 2>/dev/null; then
+        umount "$ASOUND_CONF" 2>/dev/null || umount -l "$ASOUND_CONF" 2>/dev/null || true
+    fi
+    rm -f "$RUN/mounted_asound" "$RUN/asound.conf" "$RUN/asound.conf.tmp"
+    return 0
+}
+
+case "${1:-}" in
+    --alsa-tap-on)
+        enable_alsa_tap || true
+        exit 0
+        ;;
+    --alsa-tap-off)
+        disable_alsa_tap
+        exit 0
+        ;;
+esac
+
+patch_setup_theme() {
+    MAIN_QML="$1/main.qml"
+    theme="${1##*/}"
     if [ ! -f "$MAIN_QML" ] || [ ! -f "$SNIPPET" ]; then
         return 1
     fi
@@ -51,20 +125,29 @@ ensure_setup_bridge() {
     last_brace="$(grep -n '^[[:space:]]*}[[:space:]]*$' "$MAIN_QML" | tail -n 1 | cut -d: -f1)"
     [ -n "$last_brace" ] || return 1
     lineno=0
-    : > "$RUN/main.qml.tmp"
+    : > "$RUN/setup_${theme}.qml.tmp"
     while IFS= read -r line || [ -n "$line" ]; do
         lineno=$((lineno + 1))
         if [ "$lineno" -eq "$last_brace" ]; then
-            cat "$SNIPPET" >> "$RUN/main.qml.tmp"
+            cat "$SNIPPET" >> "$RUN/setup_${theme}.qml.tmp"
         fi
-        printf '%s\n' "$line" >> "$RUN/main.qml.tmp"
+        printf '%s\n' "$line" >> "$RUN/setup_${theme}.qml.tmp"
     done < "$MAIN_QML"
-    mv -f "$RUN/main.qml.tmp" "$RUN/main.qml"
-    chmod 0644 "$RUN/main.qml"
-    smack_open "$RUN/main.qml"
-    mount --bind "$RUN/main.qml" "$MAIN_QML"
+    mv -f "$RUN/setup_${theme}.qml.tmp" "$RUN/setup_${theme}.qml"
+    chmod 0644 "$RUN/setup_${theme}.qml"
+    smack_open "$RUN/setup_${theme}.qml"
+    mount --bind "$RUN/setup_${theme}.qml" "$MAIN_QML"
     : > "$RUN/mounted_setup"
     return 0
+}
+
+ensure_setup_bridge() {
+    changed=1
+    for setup_dir in /app/share/AppSetup/qml_eco3.0 /app/share/AppSetup/qml_new2.0 /app/share/AppSetup/qml_genesis; do
+        [ -d "$setup_dir" ] || continue
+        if patch_setup_theme "$setup_dir"; then changed=0; fi
+    done
+    return "$changed"
 }
 
 # Home may not have started yet. Prepare each installed theme in its own
@@ -122,56 +205,35 @@ mount_home_theme() {
 mkdir -p "$RUN"
 smack_open "$RUN"
 
-# 1. Pre-create shared memory ring buffer with open Smack label
-if [ ! -e /dev/shm/ambient_pcm_ring ]; then
-    : > /dev/shm/ambient_pcm_ring
+# 1. Pre-create shared memory ring buffer with open Smack label (*)
+ensure_shm_ring
+
+# 2. Runtime ALSA extplug overlay on /etc/asound.conf (unless disabled by user)
+ALSA_TAP_WANTED=1
+if [ -e "$BASE/no_alsa_tap" ]; then
+    ALSA_TAP_WANTED=0
+elif [ -f "$BASE/settings.conf" ] && grep -q '^alsa_tap=0$' "$BASE/settings.conf" 2>/dev/null; then
+    ALSA_TAP_WANTED=0
 fi
-chmod 0666 /dev/shm/ambient_pcm_ring 2>/dev/null || true
-smack_open /dev/shm/ambient_pcm_ring
-
-# 2. Runtime ALSA extplug overlay on /etc/asound.conf
-if ! grep -q "LUCE_ALSA_TAP" "$ASOUND_CONF" 2>/dev/null; then
-    HW_PCM="hw:0,2"
-    if [ -r /proc/asound/pcm ] && ! grep -q "^00-02:" /proc/asound/pcm; then
-        HW_PCM="hw:0,0"
-    fi
-    cp "$ASOUND_CONF" "$RUN/asound.conf"
-    cat >> "$RUN/asound.conf" <<EOF
-
-# === LUCE_ALSA_TAP ===
-pcm_type.tap {
-    lib "$TAP_SO"
-}
-
-pcm.main_48k_dmix {
-    type dmix
-    ipc_key 5678293
-    ipc_key_add_uid 0
-    slave {
-        pcm "$HW_PCM"
-        period_time 10000
-        buffer_time 120000
-        format S16_LE
-        rate 48000
-    }
-}
-
-pcm.!main_48k {
-    type tap
-    slave.pcm "main_48k_dmix"
-}
-EOF
-    chmod 0644 "$RUN/asound.conf"
-    smack_open "$RUN/asound.conf"
-    mount --bind "$RUN/asound.conf" "$ASOUND_CONF"
-    : > "$RUN/mounted_asound"
+if [ "$ALSA_TAP_WANTED" -eq 1 ]; then
+    enable_alsa_tap || true
+else
+    disable_alsa_tap
 fi
 
-# 3. Runtime AppSetup main.qml bridge overlay & HomeScreen QML overlay
+# 3. Wait briefly for ioniqApp's boot mounts if ioniqapp.service is enabled so luce stacks cleanly on top
+if [ -e /etc/systemd/system/multi-user.target.wants/ioniqapp.service ] && [ ! -d /run/ioniqapp ]; then
+    for _ in 1 2 3 4 5; do
+        [ -d /run/ioniqapp ] && break
+        sleep 1
+    done
+fi
+
+# 4. Runtime AppSetup main.qml bridge overlay & HomeScreen QML overlay
 ensure_setup_bridge || true
 ensure_home_overlay || true
 
-# 4. Start luced daemon
+# 5. Start luced daemon
 if [ -f "$RUN/luced.pid" ] && kill -0 "$(cat "$RUN/luced.pid")" 2>/dev/null; then
     echo "luced already running (pid $(cat "$RUN/luced.pid"))"
     exit 0
@@ -189,7 +251,7 @@ set -- --port "$PORT" --settings "$BASE/settings.conf"
 DAEMON_PID=$!
 echo "$DAEMON_PID" > "$RUN/luced.pid"
 
-# 5. Background post-boot self-heal: if a late boot service (e.g. ioniqApp) over-mounts
+# 6. Background post-boot self-heal: if a late boot service (e.g. ioniqApp) over-mounts
 #    HomeScreen or AppSetup QML a few seconds later without luce's block, layer luce back on top!
 (
     for delay in 7 14; do
@@ -204,4 +266,4 @@ echo "$DAEMON_PID" > "$RUN/luced.pid"
     done
 ) >/dev/null 2>&1 &
 
-echo "luce started (pid $DAEMON_PID, port=$PORT, settings=$BASE/settings.conf)"
+echo "luce started (pid $DAEMON_PID, port=$PORT, alsa_tap=$ALSA_TAP_WANTED, settings=$BASE/settings.conf)"

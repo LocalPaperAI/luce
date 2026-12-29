@@ -50,17 +50,30 @@ QtObject {
     }
 
     function refresh(model) {
-        // Stock services can enable or disable an item while Home is visible.
+        // Stock services can enable/disable an item or swap its label/icon
+        // (for example Phone Projection -> Apple CarPlay / Android Auto) while Home is visible.
         var list = model.listHomePage, byId = {}
         for (var i = 0; i < list.length; i++) byId[list[i].itemID] = list[i]
         for (var j = 0; j < total.count; j++) {
             var row = total.rows[j], item = byId[row.itemID]
             if (!item || row.itemID < 0) continue
             var page = view[Math.floor(j / cells)]
+            var idx = j % cells
             row.tonedown = !!item.tonedown
             row.visible = !!item.visible
-            page.setProperty(j % cells, "tonedown", row.tonedown)
-            page.setProperty(j % cells, "visible", row.visible)
+            row.isAVSelected = !!item.isAVSelected
+            page.setProperty(idx, "tonedown", row.tonedown)
+            page.setProperty(idx, "visible", row.visible)
+            page.setProperty(idx, "isAVSelected", row.isAVSelected)
+            if (!row.localIcon) {
+                var lbl = item.label || ""
+                var iN = item.iconN || "", iP = item.iconP || "", iF = item.iconF || "", iD = item.iconD || ""
+                if (row.label !== lbl) { row.label = lbl; page.setProperty(idx, "label", lbl) }
+                if (row.iconN !== iN) { row.iconN = iN; page.setProperty(idx, "iconN", iN) }
+                if (row.iconP !== iP) { row.iconP = iP; page.setProperty(idx, "iconP", iP) }
+                if (row.iconF !== iF) { row.iconF = iF; page.setProperty(idx, "iconF", iF) }
+                if (row.iconD !== iD) { row.iconD = iD; page.setProperty(idx, "iconD", iD) }
+            }
         }
     }
 

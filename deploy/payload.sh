@@ -1,5 +1,5 @@
 #!/bin/sh
-# LUCE_USB_PAYLOAD — Fail-closed offline USB installer / uninstaller for luce on Gen5W_L.
+# LUCE_USB_PAYLOAD - Fail-closed offline USB installer / uninstaller for luce on Gen5W_L.
 # Chains any preserved payload.prev.sh (e.g. addioCable / ioniqApp) automatically.
 set -u
 PATH=/usr/sbin:/sbin:/usr/bin:/bin:$PATH
@@ -92,8 +92,16 @@ if [ ! -d /rw_data ] || [ ! -w /rw_data ]; then
     log "FAIL: /rw_data is not writable"
     exit 1
 fi
-if [ ! -f /app/share/AppSetup/qml_eco3.0/main.qml ] || [ ! -f /app/share/AppHomeScreen/qml_eco3.0/component/QMenuPageNoDrag.qml ]; then
-    log "FAIL: expected Gen5W_L eco3.0 QML files not found"
+has_setup=0
+for f in /app/share/AppSetup/qml_eco3.0/main.qml /app/share/AppSetup/qml_new2.0/main.qml /app/share/AppSetup/qml_genesis/main.qml; do
+    [ -f "$f" ] && has_setup=1
+done
+has_home=0
+for f in /app/share/AppHomeScreen/qml_eco3.0/component/QMenuPageNoDrag.qml /app/share/AppHomeScreen/qml_new2.0/component/QMenuPageNoDrag.qml /app/share/AppHomeScreen/qml_genesis/component/QMenuPageNoDrag.qml; do
+    [ -f "$f" ] && has_home=1
+done
+if [ "$has_setup" -ne 1 ] || [ "$has_home" -ne 1 ]; then
+    log "FAIL: expected Gen5W_L AppSetup/AppHomeScreen QML files not found"
     exit 1
 fi
 if [ ! -f "$USB_DIR/luce/SHA256SUMS" ]; then
@@ -111,7 +119,7 @@ if ! command -v sha256sum >/dev/null 2>&1; then
     fi
 fi
 if ! (cd "$USB_DIR/luce" && $SHA_CMD -c SHA256SUMS >> "$LOG" 2>&1); then
-    log "FAIL: SHA256SUMS verification failed — aborting with zero changes"
+    log "FAIL: SHA256SUMS verification failed - aborting with zero changes"
     exit 1
 fi
 

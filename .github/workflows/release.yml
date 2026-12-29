@@ -1,0 +1,86 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.1
+
+      - name: Build & test
+        run: |
+          ./scripts/make-release.sh
+          sh tests/home-tiles.sh
+
+      - name: Package USB install, USB uninstall, and release tarball
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          OUT="dist-release"
+          rm -rf "$OUT"
+          mkdir -p "$OUT/stage-install/luce" "$OUT/stage-uninstall"
+
+          cp deploy/payload.sh "$OUT/stage-install/payload.sh"
+          chmod 0755 "$OUT/stage-install/payload.sh"
+          cp -R build/release/luce/. "$OUT/stage-install/luce/"
+          : > "$OUT/stage-install/deploy-luce"
+          (cd "$OUT/stage-install" && zip -r "../luce-USB-Install.zip" payload.sh deploy-luce luce)
+
+          cp deploy/payload.sh "$OUT/stage-uninstall/payload.sh"
+          chmod 0755 "$OUT/stage-uninstall/payload.sh"
+          : > "$OUT/stage-uninstall/uninstall-luce"
+          (cd "$OUT/stage-uninstall" && zip -r "../luce-USB-Uninstall.zip" payload.sh uninstall-luce)
+
+          tar -C build/release -czf "$OUT/luce-release.tar.gz" luce
+
+          (
+            cd "$OUT"
+            sha256sum luce-USB-Install.zip luce-USB-Uninstall.zip luce-release.tar.gz > SHA256SUMS.txt
+          )
+          cat "$OUT/SHA256SUMS.txt"
+
+      - name: Extract changelog notes
+        id: notes
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          python3 - "$TAG" <<'PY' > release-notes.md
+          import pathlib, re, sys
+          tag = sys.argv[1]
+          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8") if pathlib.Path("CHANGELOG.md").exists() else ""
+          pat = re.compile(rf"^##\s+{re.escape(tag)}\b[^\n]*\n(.*?)(?=^##\s+v|\Z)", re.M | re.S)
+          m = pat.search(text)
+          if m and m.group(1).strip():
+              print(m.group(1).strip())
+          else:
+              print(f"Release {tag} of luce for Hyundai / Kia Gen5W_L.")
+          PY
+          cat release-notes.md
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          PRERELEASE=""
+          case "$TAG" in
+            *-beta*|*-rc*|*-alpha*) PRERELEASE="--prerelease" ;;
+          esac
+          gh release create "$TAG" \
+            dist-release/luce-USB-Install.zip \
+            dist-release/luce-USB-Uninstall.zip \
+            dist-release/luce-release.tar.gz \
+            dist-release/SHA256SUMS.txt \
+            --title "luce $TAG" \
+            --notes-file release-notes.md \
+            $PRERELEASE
